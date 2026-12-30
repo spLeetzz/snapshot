@@ -5,6 +5,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import app.snapshot.model.PtsUs
 import app.snapshot.model.Timebase
 import app.snapshot.model.VideoMetadata
@@ -68,8 +69,7 @@ object VideoMetadataProber {
             } else {
                 COLOR_TRANSFER_UNSPECIFIED
             }
-            val isHdr = colorTransfer == MediaFormat.COLOR_TRANSFER_ST2084 ||
-                colorTransfer == MediaFormat.COLOR_TRANSFER_HLG
+            val isHdr = isHdrColorTransfer(colorTransfer)
 
             val audioFormatValue = audioFormat
             val audioSampleRate = if (
@@ -123,6 +123,13 @@ object VideoMetadataProber {
         return if (normalized == 90 || normalized == 270) rawH to rawW else rawW to rawH
     }
 
+    /**
+     * Pure-Kotlin HDR transfer detection: PQ (ST2084) and HLG.
+     */
+    fun isHdrColorTransfer(colorTransfer: Int): Boolean =
+        colorTransfer == MediaFormat.COLOR_TRANSFER_ST2084 ||
+            colorTransfer == MediaFormat.COLOR_TRANSFER_HLG
+
     internal fun configureExtractorDataSource(
         context: Context,
         extractor: MediaExtractor,
@@ -164,19 +171,41 @@ object VideoMetadataProber {
     }
 
     private fun readNominalFps(format: MediaFormat, retriever: MediaMetadataRetriever?): Float {
-        if (format.containsKey(MediaFormat.KEY_FRAME_RATE_FLOAT)) {
-            val fps = format.getFloat(MediaFormat.KEY_FRAME_RATE_FLOAT)
-            if (fps > 0f && fps.isFinite()) return fps
-        }
         if (format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-            val fps = format.getInteger(MediaFormat.KEY_FRAME_RATE)
-            if (fps > 0) return fps.toFloat()
+            val fps = readFrameRate(format)
+            if (fps > 0f && fps.isFinite()) return fps
         }
         val captureFps = retriever
             ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
             ?.toFloatOrNull()
         if (captureFps != null && captureFps > 0f && captureFps.isFinite()) return captureFps
         return DEFAULT_NOMINAL_FPS
+    }
+
+    /**
+     * MediaFormat.KEY_FRAME_RATE may be stored as either TYPE_FLOAT or TYPE_INTEGER depending
+     * on the extractor/OEM. Resolve the stored type explicitly on API 29+ and fall back to
+     * probing both accessors on API 26-28.
+     */
+    private fun readFrameRate(format: MediaFormat): Float {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return when (format.getValueTypeForKey(MediaFormat.KEY_FRAME_RATE)) {
+                MediaFormat.TYPE_FLOAT -> format.getFloat(MediaFormat.KEY_FRAME_RATE)
+                MediaFormat.TYPE_INTEGER -> format.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat()
+                else -> 0f
+            }
+        }
+        val asFloat = try {
+            format.getFloat(MediaFormat.KEY_FRAME_RATE)
+        } catch (_: Exception) {
+            0f
+        }
+        if (asFloat > 0f && asFloat.isFinite()) return asFloat
+        return try {
+            format.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat()
+        } catch (_: Exception) {
+            0f
+        }
     }
 
     private fun normalizeRotation(rotationDegrees: Int): Int =

@@ -11,6 +11,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
@@ -18,6 +19,7 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
 import app.snapshot.media.io.AtomicMediaStorePublisher
 import app.snapshot.model.EdlPlan
 import app.snapshot.model.EdlSegment
@@ -67,10 +69,7 @@ class Pass3RenderPipeline(
         require(edl.segments.isNotEmpty()) { "EdlPlan must contain at least one segment" }
         val startWallMs = SystemClock.elapsedRealtime()
         val clippingRanges = buildClippingRanges(edl)
-        val videoEffects: List<Effect> = listOf(videoEffectFactory(edl))
-        val audioProcessors: List<AudioProcessor> =
-            if (edl.canDirectCopyAudio) emptyList() else listOf(audioProcessorFactory(edl.segments))
-        val effects = Effects(audioProcessors, videoEffects)
+        val effects = buildEffects(edl, videoEffectFactory, audioProcessorFactory)
         val editedMediaItems = clippingRanges.map { range ->
             val clippingConfiguration = MediaItem.ClippingConfiguration.Builder()
                 .setStartPositionUs(range.startPositionUs)
@@ -80,26 +79,29 @@ class Pass3RenderPipeline(
                 .setUri(sourceUri)
                 .setClippingConfiguration(clippingConfiguration)
                 .build()
-            EditedMediaItem.Builder(mediaItem)
-                .setEffects(effects)
-                .build()
+            EditedMediaItem.Builder(mediaItem).build()
         }
-        val sequence = EditedMediaItemSequence(editedMediaItems)
-        val compositionBuilder = Composition.Builder(listOf(sequence))
-            .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
-        if (edl.canDirectCopyAudio) {
-            compositionBuilder.setTransmuxAudio(true)
-        }
-        val composition = compositionBuilder.build()
+        val sequence = EditedMediaItemSequence.Builder(editedMediaItems).build()
+        val composition = buildComposition(edl, effects, listOf(sequence))
 
         val mainHandler = Handler(Looper.getMainLooper())
-        val transformer = Transformer.Builder(context)
-            .setVideoMimeType(
-                if (edl.outputSpec.preferHevc) MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264,
-            )
-            .setAudioMimeType(MimeTypes.AUDIO_AAC)
+        val transformerBuilder = Transformer.Builder(context)
+            .setVideoMimeType(videoMimeTypeFor(edl))
             .setLooper(mainHandler.looper)
+        val audioMimeType = audioMimeTypeFor(edl)
+        if (audioMimeType != null) {
+            transformerBuilder.setAudioMimeType(audioMimeType)
+        }
+        val videoEncoderSettings = VideoEncoderSettings.Builder()
+            .setBitrate(edl.outputSpec.targetBitrateBps)
+            .setiFrameIntervalSeconds(edl.outputSpec.iFrameIntervalSec.toFloat())
             .build()
+        transformerBuilder.setEncoderFactory(
+            DefaultEncoderFactory.Builder(context)
+                .setRequestedVideoEncoderSettings(videoEncoderSettings)
+                .build(),
+        )
+        val transformer = transformerBuilder.build()
         tempOutputFile.parentFile?.mkdirs()
 
         try {
@@ -133,7 +135,6 @@ class Pass3RenderPipeline(
                 val uri = withContext(Dispatchers.IO) {
                     AtomicMediaStorePublisher.publishMp4(context, tempOutputFile, displayName)
                 }
-                tempOutputFile.delete()
                 uri.toString()
             } else {
                 null
@@ -215,5 +216,43 @@ class Pass3RenderPipeline(
                     endPositionUs = segment.outPtsUs,
                 )
             }
+
+        /**
+         * Builds composition-level effects. Audio processors are omitted when audio can be
+         * transmuxed verbatim so Media3 performs a direct copy; TRIM_AV attaches the splice
+         * processor once for the whole composition timeline.
+         */
+        fun buildEffects(
+            edl: EdlPlan,
+            videoEffectFactory: (EdlPlan) -> Effect,
+            audioProcessorFactory: (List<EdlSegment>) -> AudioProcessor,
+        ): Effects {
+            val audioProcessors = if (edl.canDirectCopyAudio) {
+                emptyList()
+            } else {
+                listOf(audioProcessorFactory(edl.segments))
+            }
+            return Effects(audioProcessors, listOf(videoEffectFactory(edl)))
+        }
+
+        fun buildComposition(
+            edl: EdlPlan,
+            effects: Effects,
+            sequences: List<EditedMediaItemSequence>,
+        ): Composition {
+            val builder = Composition.Builder(sequences)
+                .setEffects(effects)
+                .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+            if (edl.canDirectCopyAudio) {
+                builder.setTransmuxAudio(true)
+            }
+            return builder.build()
+        }
+
+        fun videoMimeTypeFor(edl: EdlPlan): String =
+            if (edl.outputSpec.preferHevc) MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264
+
+        fun audioMimeTypeFor(edl: EdlPlan): String? =
+            if (edl.canDirectCopyAudio) null else MimeTypes.AUDIO_AAC
     }
 }

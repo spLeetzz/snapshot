@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.Build
 import app.snapshot.media.io.VideoMetadataProber
 import app.snapshot.model.BoxPx
 import app.snapshot.model.Detection
@@ -137,6 +138,12 @@ class Pass1ProxyAnalyzer(
 
             val codec = MediaCodec.createDecoderByType(mime)
             decoder = codec
+            if (metadata.isHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                format.setInteger(
+                    MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                    MediaFormat.COLOR_TRANSFER_SDR_VIDEO,
+                )
+            }
             codec.configure(format, egl.inputSurface, null, 0)
             codec.start()
 
@@ -249,40 +256,36 @@ class Pass1ProxyAnalyzer(
             when {
                 outIndex >= 0 -> {
                     stallLoops = 0
-                    val endOfStream =
-                        bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                    if (endOfStream) {
-                        codec.releaseOutputBuffer(outIndex, false)
-                        outputDone = true
-                    } else {
-                        val isCodecConfig =
-                            bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
-                        val ptsUs = bufferInfo.presentationTimeUs
-                        if (isCodecConfig || !stridePolicy.shouldProcess(ptsUs)) {
-                            codec.releaseOutputBuffer(outIndex, false)
-                        } else {
-                            codec.releaseOutputBuffer(outIndex, true)
-                            if (!egl.awaitFrame()) {
-                                throw IllegalStateException(
-                                    "Timed out waiting for decoded frame at ptsUs=$ptsUs",
-                                )
-                            }
-                            val proxy = egl.renderProxy()
-                            val detections = engine.detectAndTrack(
-                                ptsUs = ptsUs,
-                                proxyRgba = proxy,
-                                srcW = metadata.uprightWidth,
-                                srcH = metadata.uprightHeight,
-                                confThresh = config.detectionConfThreshold,
-                                cropExtractor = { box -> egl.renderReidCrop(box) },
+                    val flags = bufferInfo.flags
+                    val endOfStream = flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                    val isCodecConfig = flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                    val ptsUs = bufferInfo.presentationTimeUs
+                    val isFrame = !isCodecConfig && (!endOfStream || bufferInfo.size > 0)
+                    if (isFrame && stridePolicy.shouldProcess(ptsUs)) {
+                        codec.releaseOutputBuffer(outIndex, true)
+                        if (!egl.awaitFrame()) {
+                            throw IllegalStateException(
+                                "Timed out waiting for decoded frame at ptsUs=$ptsUs",
                             )
-                            if (ptsUs > lastWrittenPtsUs) {
-                                writer.writeFrame(FrameDetections(ptsUs, detections))
-                                lastWrittenPtsUs = ptsUs
-                            }
-                            onProgress(ptsUs.coerceAtLeast(0L), durationUs)
                         }
+                        val proxy = egl.renderProxy()
+                        val detections = engine.detectAndTrack(
+                            ptsUs = ptsUs,
+                            proxyRgba = proxy,
+                            srcW = metadata.uprightWidth,
+                            srcH = metadata.uprightHeight,
+                            confThresh = config.detectionConfThreshold,
+                            cropExtractor = { box -> egl.renderReidCrop(box) },
+                        )
+                        if (ptsUs > lastWrittenPtsUs) {
+                            writer.writeFrame(FrameDetections(ptsUs, detections))
+                            lastWrittenPtsUs = ptsUs
+                        }
+                        onProgress(ptsUs.coerceAtLeast(0L), durationUs)
+                    } else {
+                        codec.releaseOutputBuffer(outIndex, false)
                     }
+                    if (endOfStream) outputDone = true
                 }
                 outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     stallLoops = 0

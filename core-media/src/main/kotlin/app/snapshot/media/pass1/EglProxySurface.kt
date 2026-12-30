@@ -10,7 +10,7 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.Matrix
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.view.Surface
 import app.snapshot.model.BoxPx
 import java.nio.ByteBuffer
@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -44,6 +45,7 @@ class EglProxySurface(
 
     private var surfaceTexture: SurfaceTexture? = null
     private var inputSurfaceInternal: Surface? = null
+    private var frameCallbackThread: HandlerThread? = null
 
     private var program = 0
     private var externalTextureId = 0
@@ -82,22 +84,28 @@ class EglProxySurface(
     private val proxyViewportW: Int
     private val proxyViewportH: Int
 
+    /** Exact float letterbox scale matching YoloDetector.LetterboxTransform.compute. */
+    val letterboxScale: Float = min(
+        PROXY_SIZE.toFloat() / uprightWidth.toFloat(),
+        PROXY_SIZE.toFloat() / uprightHeight.toFloat(),
+    )
+
+    /** Exact float horizontal letterbox pad in proxy pixels. */
+    val letterboxPadX: Float = (PROXY_SIZE - uprightWidth * letterboxScale) / 2f
+
+    /** Exact float vertical letterbox pad in proxy pixels. */
+    val letterboxPadY: Float = (PROXY_SIZE - uprightHeight * letterboxScale) / 2f
+
     val inputSurface: Surface
         get() = inputSurfaceInternal ?: throw IllegalStateException("EglProxySurface is closed")
 
     init {
         require(uprightWidth > 0) { "uprightWidth must be > 0, got $uprightWidth" }
         require(uprightHeight > 0) { "uprightHeight must be > 0, got $uprightHeight" }
-        val sourceAspect = uprightWidth.toFloat() / uprightHeight.toFloat()
-        if (sourceAspect >= 1f) {
-            proxyViewportW = PROXY_SIZE
-            proxyViewportH = max(1, (PROXY_SIZE / sourceAspect).roundToInt())
-        } else {
-            proxyViewportH = PROXY_SIZE
-            proxyViewportW = max(1, (PROXY_SIZE * sourceAspect).roundToInt())
-        }
-        proxyViewportX = (PROXY_SIZE - proxyViewportW) / 2
-        proxyViewportY = (PROXY_SIZE - proxyViewportH) / 2
+        proxyViewportW = max(1, (uprightWidth * letterboxScale).roundToInt())
+        proxyViewportH = max(1, (uprightHeight * letterboxScale).roundToInt())
+        proxyViewportX = letterboxPadX.roundToInt()
+        proxyViewportY = letterboxPadY.roundToInt()
         try {
             initEgl()
         } catch (t: Throwable) {
@@ -140,7 +148,6 @@ class EglProxySurface(
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glViewport(proxyViewportX, proxyViewportY, proxyViewportW, proxyViewportH)
         drawQuad(fullTexCoords)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         proxyBuffer.clear()
         GLES20.glReadPixels(
             0,
@@ -152,6 +159,7 @@ class EglProxySurface(
             proxyBuffer,
         )
         proxyBuffer.position(0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         return proxyBuffer
     }
 
@@ -185,7 +193,6 @@ class EglProxySurface(
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, reidFbo)
         GLES20.glViewport(0, 0, REID_CROP_WIDTH, REID_CROP_HEIGHT)
         drawQuad(cropTexCoords)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         reidBuffer.clear()
         GLES20.glReadPixels(
             0,
@@ -197,6 +204,7 @@ class EglProxySurface(
             reidBuffer,
         )
         reidBuffer.position(0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         return reidBuffer
     }
 
@@ -208,8 +216,14 @@ class EglProxySurface(
         surfaceTexture = null
         val surface = inputSurfaceInternal
         inputSurfaceInternal = null
+        val callbackThread = frameCallbackThread
+        frameCallbackThread = null
         try {
             texture?.setOnFrameAvailableListener(null)
+        } catch (_: Exception) {
+        }
+        try {
+            callbackThread?.quitSafely()
         } catch (_: Exception) {
         }
         try {
@@ -390,9 +404,12 @@ class EglProxySurface(
     }
 
     private fun setupSurfaceTexture() {
+        val thread = HandlerThread("SnapshotProxyGl")
+        thread.start()
+        frameCallbackThread = thread
         val texture = SurfaceTexture(externalTextureId)
         texture.setDefaultBufferSize(rawWidth, rawHeight)
-        texture.setOnFrameAvailableListener({ onFrameAvailable() }, Handler(Looper.getMainLooper()))
+        texture.setOnFrameAvailableListener({ onFrameAvailable() }, Handler(thread.looper))
         surfaceTexture = texture
         inputSurfaceInternal = Surface(texture)
     }
@@ -564,6 +581,8 @@ class EglProxySurface(
             attribute vec2 aTexCoord;
             varying vec2 vTexCoord;
             void main() {
+                // Flip NDC Y so uv v=1 (top of upright frame) lands on GL row y=0.
+                // glReadPixels starts at y=0, so readback rows come out top-down.
                 gl_Position = vec4(aPosition.x, -aPosition.y, 0.0, 1.0);
                 vTexCoord = aTexCoord;
             }
@@ -591,6 +610,8 @@ class EglProxySurface(
             in vec2 aTexCoord;
             out vec2 vTexCoord;
             void main() {
+                // Flip NDC Y so uv v=1 (top of upright frame) lands on GL row y=0.
+                // glReadPixels starts at y=0, so readback rows come out top-down.
                 gl_Position = vec4(aPosition.x, -aPosition.y, 0.0, 1.0);
                 vTexCoord = aTexCoord;
             }
