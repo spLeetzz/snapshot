@@ -321,6 +321,56 @@ class GlMathAndAudioProcessorTest {
     }
 
     @Test
+    fun `splice fade clamps effective fade for ultra short segments`() {
+        val segments = listOf(
+            EdlSegment(inPtsUs = 0L, outPtsUs = 100_000L, outOffsetUs = 0L),
+            EdlSegment(inPtsUs = 200_000L, outPtsUs = 204_000L, outOffsetUs = 100_000L),
+            EdlSegment(inPtsUs = 300_000L, outPtsUs = 400_000L, outOffsetUs = 104_000L),
+        )
+        val processor = SpliceFadeAudioProcessor(segments, fadeDurationMs = 3.0f)
+        val format = AudioFormat(48_000, 2, C.ENCODING_PCM_16BIT)
+        assertEquals(format, processor.configure(format))
+        assertTrue(processor.isActive())
+        processor.flush()
+
+        val amplitude = (Short.MAX_VALUE / 2).toShort()
+        val firstSegmentFrames = 4800
+        val shortSegmentFrames = 192
+        val secondBoundary = firstSegmentFrames + shortSegmentFrames
+        val totalFrames = firstSegmentFrames + shortSegmentFrames + 4800
+
+        processor.queueInput(pcm16StereoBuffer(totalFrames, amplitude))
+        val output = processor.getOutput()
+        assertEquals(totalFrames * 4, output.remaining())
+        assertEquals(totalFrames.toLong(), processor.outputFrameCursor)
+
+        // Fades on both sides of the ultra-short middle segment still reach exact zero.
+        assertEquals(0, readSample(output, firstSegmentFrames - 1, 0))
+        assertEquals(0, readSample(output, firstSegmentFrames, 0))
+        assertEquals(0, readSample(output, secondBoundary - 1, 0))
+        assertEquals(0, readSample(output, secondBoundary, 0))
+
+        // Effective fade clamps to shortSegmentFrames / 2 = 96 frames on both sides.
+        val shortFadeFrames = shortSegmentFrames / 2
+        assertEquals(
+            amplitude.toInt(),
+            readSample(output, firstSegmentFrames + shortFadeFrames - 1, 0),
+        )
+        assertEquals(
+            amplitude.toInt(),
+            readSample(output, firstSegmentFrames + shortFadeFrames, 0),
+        )
+        val shortFadeMid = readSample(output, firstSegmentFrames + shortFadeFrames / 2, 0)
+        assertTrue(shortFadeMid > 0 && shortFadeMid < amplitude.toInt())
+
+        // Long segments and the stream end remain bit-exact.
+        assertEquals(amplitude.toInt(), readSample(output, firstSegmentFrames / 2, 0))
+        assertEquals(amplitude.toInt(), readSample(output, firstSegmentFrames - 145, 0))
+        assertEquals(amplitude.toInt(), readSample(output, secondBoundary + 2400, 0))
+        assertEquals(amplitude.toInt(), readSample(output, totalFrames - 1, 0))
+    }
+
+    @Test
     fun `splice fade is inactive for zero or one segment`() {
         val format = AudioFormat(48_000, 2, C.ENCODING_PCM_16BIT)
         val singleSegment = listOf(EdlSegment(0L, 100_000L, 0L))

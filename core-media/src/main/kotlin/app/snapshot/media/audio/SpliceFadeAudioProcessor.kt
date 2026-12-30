@@ -38,7 +38,10 @@ class SpliceFadeAudioProcessor(
     private var channelCount = 0
     private var bytesPerFrame = 0
     private var fadeFrames = 0
+    private var segmentFrameCounts: LongArray = EMPTY_LONG_ARRAY
     private var boundaries: LongArray = EMPTY_LONG_ARRAY
+    private var fadeOutFrames: IntArray = EMPTY_INT_ARRAY
+    private var fadeInFrames: IntArray = EMPTY_INT_ARRAY
     private var nextBoundaryIndex = 0
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
@@ -48,7 +51,10 @@ class SpliceFadeAudioProcessor(
 
         if (segments.size <= 1) {
             fadeFrames = 0
+            segmentFrameCounts = EMPTY_LONG_ARRAY
             boundaries = EMPTY_LONG_ARRAY
+            fadeOutFrames = EMPTY_INT_ARRAY
+            fadeInFrames = EMPTY_INT_ARRAY
             nextBoundaryIndex = 0
             outputFrameCursor = 0L
             return AudioFormat.NOT_SET
@@ -66,21 +72,42 @@ class SpliceFadeAudioProcessor(
         fadeFrames = Timebase.ptsUsToSamples(fadeUs, inputAudioFormat.sampleRate)
             .coerceAtMost(Int.MAX_VALUE.toLong())
             .toInt()
-        computeBoundaries()
+        computeTimeline()
         outputFrameCursor = 0L
         nextBoundaryIndex = 0
         return AudioFormat(inputAudioFormat.sampleRate, inputAudioFormat.channelCount, C.ENCODING_PCM_16BIT)
     }
 
-    private fun computeBoundaries() {
-        val boundaryCount = segments.size - 1
+    private fun computeTimeline() {
+        val segmentCount = segments.size
+        if (segmentFrameCounts.size != segmentCount) {
+            segmentFrameCounts = LongArray(segmentCount)
+        }
+        for (i in 0 until segmentCount) {
+            val segment = segments[i]
+            val startFrame = Timebase.ptsUsToSamples(segment.inPtsUs, sampleRate)
+            val endFrame = Timebase.ptsUsToSamples(segment.outPtsUs, sampleRate)
+            segmentFrameCounts[i] = (endFrame - startFrame).coerceAtLeast(0L)
+        }
+
+        val boundaryCount = segmentCount - 1
         if (boundaries.size != boundaryCount) {
             boundaries = LongArray(boundaryCount)
+            fadeOutFrames = IntArray(boundaryCount)
+            fadeInFrames = IntArray(boundaryCount)
         }
         var cumulativeFrames = 0L
         for (i in 0 until boundaryCount) {
-            cumulativeFrames += Timebase.ptsUsToSamples(segments[i].durationUs, sampleRate)
+            cumulativeFrames += segmentFrameCounts[i]
             boundaries[i] = cumulativeFrames
+            val outgoingHalf = (segmentFrameCounts[i] / 2L)
+                .coerceAtMost(Int.MAX_VALUE.toLong())
+                .toInt()
+            val incomingHalf = (segmentFrameCounts[i + 1] / 2L)
+                .coerceAtMost(Int.MAX_VALUE.toLong())
+                .toInt()
+            fadeOutFrames[i] = minOf(fadeFrames, outgoingHalf)
+            fadeInFrames[i] = minOf(fadeFrames, incomingHalf)
         }
     }
 
@@ -103,12 +130,11 @@ class SpliceFadeAudioProcessor(
             nextBoundaryIndex++
         }
 
-        val fadeFramesLong = fadeFrames.toLong()
         val boundaryNearBuffer =
             (nextBoundaryIndex < boundaries.size &&
-                boundaries[nextBoundaryIndex] - fadeFramesLong < endFrame) ||
+                boundaries[nextBoundaryIndex] - fadeOutFrames[nextBoundaryIndex].toLong() < endFrame) ||
                 (nextBoundaryIndex > 0 &&
-                    boundaries[nextBoundaryIndex - 1] + fadeFramesLong > startFrame)
+                    boundaries[nextBoundaryIndex - 1] + fadeInFrames[nextBoundaryIndex - 1].toLong() > startFrame)
 
         if (fadeFrames <= 0 || !boundaryNearBuffer) {
             copyFrames(inputBuffer, outputBuffer, outputBytes)
@@ -125,22 +151,29 @@ class SpliceFadeAudioProcessor(
 
             var gain = 1f
             if (nextBoundaryIndex < boundaries.size) {
-                val distanceToBoundary = boundaries[nextBoundaryIndex] - frame
-                if (distanceToBoundary > 0L && distanceToBoundary <= fadeFramesLong) {
-                    val fadeIndex = distanceToBoundary - 1L
-                    gain = raisedCosine(fadeIndex, fadeFrames)
+                val fadeOut = fadeOutFrames[nextBoundaryIndex]
+                if (fadeOut > 0) {
+                    val distanceToBoundary = boundaries[nextBoundaryIndex] - frame
+                    if (distanceToBoundary > 0L && distanceToBoundary <= fadeOut.toLong()) {
+                        val fadeIndex = distanceToBoundary - 1L
+                        gain = raisedCosine(fadeIndex, fadeOut)
+                    }
                 }
             }
 
-            val boundaryAtOrBefore = when {
-                nextBoundaryIndex < boundaries.size && boundaries[nextBoundaryIndex] == frame -> frame
-                nextBoundaryIndex > 0 -> boundaries[nextBoundaryIndex - 1]
-                else -> -1L
+            val boundaryIndexAtOrBefore = when {
+                nextBoundaryIndex < boundaries.size && boundaries[nextBoundaryIndex] == frame ->
+                    nextBoundaryIndex
+                nextBoundaryIndex > 0 -> nextBoundaryIndex - 1
+                else -> -1
             }
-            if (boundaryAtOrBefore >= 0L) {
-                val framesSinceBoundary = frame - boundaryAtOrBefore
-                if (framesSinceBoundary >= 0L && framesSinceBoundary < fadeFramesLong) {
-                    gain *= raisedCosine(framesSinceBoundary, fadeFrames)
+            if (boundaryIndexAtOrBefore >= 0) {
+                val fadeIn = fadeInFrames[boundaryIndexAtOrBefore]
+                if (fadeIn > 0) {
+                    val framesSinceBoundary = frame - boundaries[boundaryIndexAtOrBefore]
+                    if (framesSinceBoundary >= 0L && framesSinceBoundary < fadeIn.toLong()) {
+                        gain *= raisedCosine(framesSinceBoundary, fadeIn)
+                    }
                 }
             }
 
@@ -176,8 +209,17 @@ class SpliceFadeAudioProcessor(
         outputBuffer.flip()
     }
 
-    private fun raisedCosine(frameOffset: Long, totalFrames: Int): Float {
-        val u = frameOffset.toFloat() / totalFrames.toFloat()
+    private fun raisedCosine(frameOffset: Long, effectiveFadeFrames: Int): Float {
+        if (effectiveFadeFrames <= 1) {
+            return 0f
+        }
+        if (frameOffset <= 0L) {
+            return 0f
+        }
+        if (frameOffset >= (effectiveFadeFrames - 1).toLong()) {
+            return 1f
+        }
+        val u = frameOffset.toFloat() / (effectiveFadeFrames - 1).toFloat()
         return 0.5f * (1f - cos(PI_F * u))
     }
 
@@ -190,7 +232,10 @@ class SpliceFadeAudioProcessor(
         outputFrameCursor = 0L
         nextBoundaryIndex = 0
         fadeFrames = 0
+        segmentFrameCounts = EMPTY_LONG_ARRAY
         boundaries = EMPTY_LONG_ARRAY
+        fadeOutFrames = EMPTY_INT_ARRAY
+        fadeInFrames = EMPTY_INT_ARRAY
         sampleRate = 0
         channelCount = 0
         bytesPerFrame = 0
@@ -199,5 +244,6 @@ class SpliceFadeAudioProcessor(
     companion object {
         private const val PI_F = 3.1415927f
         private val EMPTY_LONG_ARRAY = LongArray(0)
+        private val EMPTY_INT_ARRAY = IntArray(0)
     }
 }

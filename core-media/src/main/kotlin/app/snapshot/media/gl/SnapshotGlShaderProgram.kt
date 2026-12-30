@@ -35,7 +35,8 @@ class SnapshotGlShaderProgram @Suppress("UNUSED_PARAMETER") constructor(
     private var srcH = 0
     private var outW = 0
     private var outH = 0
-    private var redactFeatherNorm = 0f
+    private var redactFeatherNormX = 0f
+    private var redactFeatherNormY = 0f
 
     private var programId = 0
     private var uInputTexLoc = -1
@@ -98,7 +99,8 @@ class SnapshotGlShaderProgram @Suppress("UNUSED_PARAMETER") constructor(
         srcH = inputHeight
         outW = width
         outH = height
-        redactFeatherNorm = ShaderUniformMath.FEATHER_WIDTH_PX / width.toFloat()
+        redactFeatherNormX = ShaderUniformMath.FEATHER_WIDTH_PX / width.toFloat()
+        redactFeatherNormY = ShaderUniformMath.FEATHER_WIDTH_PX / height.toFloat()
         return Size(width, height)
     }
 
@@ -134,7 +136,7 @@ class SnapshotGlShaderProgram @Suppress("UNUSED_PARAMETER") constructor(
                 ShaderUniformMath.FAINT_BLUR_DIM
             }
             try {
-                blurPass.execute(inputTexId, srcW, srcH, dimFactor)
+                blurPass.execute(inputTexId, dimFactor)
             } catch (e: GlUtil.GlException) {
                 throw VideoFrameProcessingException("DualKawaseBlurPass failed", e, presentationTimeUs)
             }
@@ -160,7 +162,7 @@ class SnapshotGlShaderProgram @Suppress("UNUSED_PARAMETER") constructor(
         GLES20.glUniform4f(uSrcRectLoc, uniforms.srcU0, uniforms.srcV0, uniforms.srcU1, uniforms.srcV1)
         GLES20.glUniform4f(uRedactRectLoc, uniforms.rX0, uniforms.rY0, uniforms.rX1, uniforms.rY1)
         GLES20.glUniform1f(uFeatherNormLoc, uniforms.featherNorm)
-        GLES20.glUniform1f(uRedactFeatherNormLoc, redactFeatherNorm)
+        GLES20.glUniform2f(uRedactFeatherNormLoc, redactFeatherNormX, redactFeatherNormY)
         GLES20.glUniform1i(uUseBlurBgLoc, if (uniforms.useBlurBg) 1 else 0)
         GLES20.glUniform1f(
             uBlurBgGainLoc,
@@ -216,7 +218,8 @@ class SnapshotGlShaderProgram @Suppress("UNUSED_PARAMETER") constructor(
         srcH = 0
         outW = 0
         outH = 0
-        redactFeatherNorm = 0f
+        redactFeatherNormX = 0f
+        redactFeatherNormY = 0f
     }
 
     private fun clearGlErrors() {
@@ -239,7 +242,7 @@ class SnapshotGlShaderProgram @Suppress("UNUSED_PARAMETER") constructor(
             uniform vec4 uSrcRect;
             uniform vec4 uRedactRect;
             uniform float uFeatherNorm;
-            uniform float uRedactFeatherNorm;
+            uniform vec2 uRedactFeatherNorm;
             uniform int uUseBlurBg;
             uniform float uBlurBgGain;
 
@@ -305,9 +308,11 @@ class SnapshotGlShaderProgram @Suppress("UNUSED_PARAMETER") constructor(
 
                 float horizontalCoverage;
                 if (uFeatherNorm > 0.0) {
-                    float halfFeather = 0.5 * uFeatherNorm / dstSize.x;
-                    horizontalCoverage = smoothstep(-halfFeather, halfFeather, local.x) *
-                        (1.0 - smoothstep(1.0 - halfFeather, 1.0 + halfFeather, local.x));
+                    float featherLocal = clamp(uFeatherNorm / dstSize.x, 0.0, 0.49);
+                    horizontalCoverage = (local.x >= 0.0 && local.x <= 1.0)
+                        ? smoothstep(0.0, featherLocal, local.x) *
+                            (1.0 - smoothstep(1.0 - featherLocal, 1.0, local.x))
+                        : 0.0;
                 } else {
                     horizontalCoverage = (local.x >= 0.0 && local.x <= 1.0) ? 1.0 : 0.0;
                 }
@@ -321,15 +326,15 @@ class SnapshotGlShaderProgram @Suppress("UNUSED_PARAMETER") constructor(
                     vec4 foreground = sampleCatmullRom(uInputTex, srcUV, uInputTexSize);
 
                     if (uMode == 3 && uRedactRect.z > uRedactRect.x && uRedactRect.w > uRedactRect.y) {
-                        float redactFeather = max(uRedactFeatherNorm, 1e-5);
+                        vec2 redactFeather = max(uRedactFeatherNorm, vec2(1e-5));
                         float maskX =
-                            smoothstep(uRedactRect.x - redactFeather, uRedactRect.x + redactFeather, uv.x) *
-                            (1.0 - smoothstep(uRedactRect.z - redactFeather, uRedactRect.z + redactFeather, uv.x));
+                            smoothstep(uRedactRect.x - redactFeather.x, uRedactRect.x + redactFeather.x, uv.x) *
+                            (1.0 - smoothstep(uRedactRect.z - redactFeather.x, uRedactRect.z + redactFeather.x, uv.x));
                         float maskY =
-                            smoothstep(uRedactRect.y - redactFeather, uRedactRect.y + redactFeather, uv.y) *
-                            (1.0 - smoothstep(uRedactRect.w - redactFeather, uRedactRect.w + redactFeather, uv.y));
+                            smoothstep(uRedactRect.y - redactFeather.y, uRedactRect.y + redactFeather.y, uv.y) *
+                            (1.0 - smoothstep(uRedactRect.w - redactFeather.y, uRedactRect.w + redactFeather.y, uv.y));
                         float redactMask = maskX * maskY;
-                        vec4 blurred = texture(uBlurTex, uv);
+                        vec4 blurred = texture(uBlurTex, srcUV);
                         foreground = mix(foreground, vec4(blurred.rgb, foreground.a), redactMask);
                     }
 

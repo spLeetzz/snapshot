@@ -26,7 +26,7 @@ internal class DualKawaseBlurPass {
     private var upProgramId = 0
 
     private var downInputTexLoc = -1
-    private var downTexelSizeLoc = -1
+    private var downDestTexelSizeLoc = -1
     private var upBlurTexLoc = -1
     private var upTexelSizeLoc = -1
     private var upDimFactorLoc = -1
@@ -71,9 +71,8 @@ internal class DualKawaseBlurPass {
         }
     }
 
-    fun execute(inputTexId: Int, inputW: Int, inputH: Int, dimFactor: Float) {
+    fun execute(inputTexId: Int, dimFactor: Float) {
         check(configured) { "DualKawaseBlurPass.configure() must be called before execute()" }
-        require(inputW > 0 && inputH > 0) { "Input dimensions must be positive: ${inputW}x$inputH" }
 
         GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, savedFboBinding, 0)
         GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, savedViewport, 0)
@@ -87,7 +86,11 @@ internal class DualKawaseBlurPass {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, inputTexId)
         GLES20.glUniform1i(downInputTexLoc, 0)
-        GLES20.glUniform2f(downTexelSizeLoc, 1.0f / inputW.toFloat(), 1.0f / inputH.toFloat())
+        GLES20.glUniform2f(
+            downDestTexelSizeLoc,
+            1.0f / blurWidth.toFloat(),
+            1.0f / blurHeight.toFloat(),
+        )
         quad.bind()
         quad.draw()
 
@@ -150,7 +153,7 @@ internal class DualKawaseBlurPass {
         quad.release()
 
         downInputTexLoc = -1
-        downTexelSizeLoc = -1
+        downDestTexelSizeLoc = -1
         upBlurTexLoc = -1
         upTexelSizeLoc = -1
         upDimFactorLoc = -1
@@ -190,7 +193,7 @@ internal class DualKawaseBlurPass {
             "DualKawaseUpsample",
         )
         downInputTexLoc = GlProgramCompiler.requireUniform(downProgramId, "uInputTex")
-        downTexelSizeLoc = GlProgramCompiler.requireUniform(downProgramId, "uInputTexelSize")
+        downDestTexelSizeLoc = GlProgramCompiler.requireUniform(downProgramId, "uDestTexelSize")
         upBlurTexLoc = GlProgramCompiler.requireUniform(upProgramId, "uBlurTex")
         upTexelSizeLoc = GlProgramCompiler.requireUniform(upProgramId, "uBlurTexelSize")
         upDimFactorLoc = GlProgramCompiler.requireUniform(upProgramId, "uDimFactor")
@@ -210,11 +213,11 @@ internal class DualKawaseBlurPass {
             #version 300 es
             precision highp float;
             uniform sampler2D uInputTex;
-            uniform vec2 uInputTexelSize;
+            uniform vec2 uDestTexelSize;
             in vec2 vTexCoord;
             out vec4 outColor;
             void main() {
-                vec2 halfPixel = uInputTexelSize * 0.5;
+                vec2 halfPixel = uDestTexelSize * 0.5;
                 vec4 sum = texture(uInputTex, vTexCoord) * 4.0;
                 sum += texture(uInputTex, vTexCoord + vec2(-halfPixel.x, -halfPixel.y));
                 sum += texture(uInputTex, vTexCoord + vec2( halfPixel.x, -halfPixel.y));
