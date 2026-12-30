@@ -115,5 +115,11 @@ class CoreModelTest {
         assertEquals(300f, nearBeforeCut.crop.cx, 1e-2f)
         val nearAfterCut = plan.evaluateAtOutputPtsUs(130_000L)
         assertEquals(800f, nearAfterCut.crop.cx, 1e-2f)
+
+        // Zero-allocation path matches allocating wrapper exactly
+        val reusable = MutableKeyframeSample()
+        plan.evaluateOutputInto(50_000L, reusable)
+        assertEquals(250f, reusable.cropCx, 1e-2f)
+        assertEquals(FrameRenderMode.LOCKED_CROP, reusable.mode)
     }
 }

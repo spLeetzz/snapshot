@@ -32,6 +32,9 @@ Snapshot is an offline, distractor-proof visual-lock and zero-copy hardware vide
 8. **Strict Singleton / Zero Dead Code / Zero Bloat:**
    - Use renowned libraries: Jetpack Media3 (`Transformer`, `ExoPlayer`, `GlEffect`), LiteRT (`litert`, `litert-gpu`), AndroidX `WorkManager`, Jetpack Compose Material 3.
    - No unused files, no placeholder stubs, no generic purple UI themes.
+9. **CI-Only Android Builds (GitHub Actions — Zero Local Android Installs):**
+   - NEVER install Android SDK, JDK, Gradle, or emulators on the developer's PC, and NEVER sideload/install onto the user's phone automatically.
+   - All Gradle builds, unit tests, and debug APK compilation run exclusively in `.github/workflows/android-ci.yml` on GitHub Actions. Agents must commit on a feature branch, open a PR, and verify via GitHub Actions checks.
 
 ## Module Dependency Graph
 

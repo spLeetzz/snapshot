@@ -1,5 +1,7 @@
 package app.snapshot.model
 
+import kotlin.math.abs
+
 enum class FrameRenderMode {
     /** Crop & follow target according to [CropKeyframe.crop]. */
     LOCKED_CROP,
@@ -45,6 +47,51 @@ data class CropKeyframe(
     val blendWeight: Float = 1f,
 )
 
+/**
+ * Reusable mutable sample struct for zero-allocation OpenGL render thread evaluation.
+ * Pre-allocate one instance per GL thread and pass to [EdlPlan.evaluateOutputInto] / [EdlPlan.evaluateSourceInto].
+ */
+class MutableKeyframeSample {
+    var sourcePtsUs: PtsUs = 0L
+    var outputPtsUs: PtsUs = 0L
+    var cropCx: Float = 0f
+    var cropCy: Float = 0f
+    var cropCw: Float = 0f
+    var cropCh: Float = 0f
+    var hasTargetBox: Boolean = false
+    var targetX1: Float = 0f
+    var targetY1: Float = 0f
+    var targetX2: Float = 0f
+    var targetY2: Float = 0f
+    var mode: FrameRenderMode = FrameRenderMode.FULL_FRAME
+    var blendWeight: Float = 1f
+
+    internal fun copyFrom(kf: CropKeyframe) {
+        sourcePtsUs = kf.sourcePtsUs
+        outputPtsUs = kf.outputPtsUs
+        cropCx = kf.crop.cx
+        cropCy = kf.crop.cy
+        cropCw = kf.crop.cw
+        cropCh = kf.crop.ch
+        val tb = kf.targetBox
+        if (tb != null) {
+            hasTargetBox = true
+            targetX1 = tb.x1
+            targetY1 = tb.y1
+            targetX2 = tb.x2
+            targetY2 = tb.y2
+        } else {
+            hasTargetBox = false
+            targetX1 = 0f
+            targetY1 = 0f
+            targetX2 = 0f
+            targetY2 = 0f
+        }
+        mode = kf.mode
+        blendWeight = kf.blendWeight
+    }
+}
+
 enum class AnomalyKind {
     TARGET_LEFT_FRAME,
     LOW_CONFIDENCE_RELINK,
@@ -82,13 +129,22 @@ data class EdlPlan(
         get() = absentPolicy != AbsentPolicy.TRIM_AV
 
     /**
-     * Evaluates the interpolated [CropKeyframe] at [outputPtsUs] in O(log N) via binary search.
-     * Safe to call inside the OpenGL render thread.
+     * Zero-allocation O(log N) evaluation at [outputPtsUs] for the OpenGL render thread.
+     * Detects true EDL cut discontinuities via `(sourceDelta - outputDelta)` rather than fixed frame intervals,
+     * so VFR and thermal-strided streams stay exact without ever smearing across hard cuts.
      */
-    fun evaluateAtOutputPtsUs(outputPtsUs: PtsUs): CropKeyframe {
+    fun evaluateOutputInto(outputPtsUs: PtsUs, out: MutableKeyframeSample) {
         require(keyframes.isNotEmpty()) { "EdlPlan has no keyframes" }
-        if (outputPtsUs <= keyframes.first().outputPtsUs) return keyframes.first()
-        if (outputPtsUs >= keyframes.last().outputPtsUs) return keyframes.last()
+        val first = keyframes.first()
+        if (outputPtsUs <= first.outputPtsUs) {
+            out.copyFrom(first)
+            return
+        }
+        val last = keyframes.last()
+        if (outputPtsUs >= last.outputPtsUs) {
+            out.copyFrom(last)
+            return
+        }
 
         var lo = 0
         var hi = keyframes.lastIndex
@@ -98,47 +154,70 @@ data class EdlPlan(
             when {
                 midPts < outputPtsUs -> lo = mid + 1
                 midPts > outputPtsUs -> hi = mid - 1
-                else -> return keyframes[mid]
+                else -> {
+                    out.copyFrom(keyframes[mid])
+                    return
+                }
             }
         }
-        // hi < lo; outputPtsUs is in (keyframes[hi], keyframes[lo])
         val a = keyframes[hi]
         val b = keyframes[lo]
-        // Never interpolate across a mode change or a hard cut discontinuity (> 120ms source jump)
         val sourceGapUs = b.sourcePtsUs - a.sourcePtsUs
-        if (a.mode != b.mode || sourceGapUs <= 0L || sourceGapUs > 120_000L) {
-            return if (outputPtsUs - a.outputPtsUs <= b.outputPtsUs - outputPtsUs) a else b
+        val outputGapUs = b.outputPtsUs - a.outputPtsUs
+        val isCutDiscontinuity = abs(sourceGapUs - outputGapUs) > CUT_DISCONTINUITY_TOL_US
+        if (a.mode != b.mode || sourceGapUs <= 0L || outputGapUs <= 0L || isCutDiscontinuity) {
+            out.copyFrom(if (outputPtsUs - a.outputPtsUs <= b.outputPtsUs - outputPtsUs) a else b)
+            return
         }
-        val span = (b.outputPtsUs - a.outputPtsUs).coerceAtLeast(1L)
-        val t = ((outputPtsUs - a.outputPtsUs).toDouble() / span.toDouble()).toFloat().coerceIn(0f, 1f)
-        val interpTarget = if (a.targetBox != null && b.targetBox != null) {
-            BoxPx(
-                x1 = a.targetBox.x1 + (b.targetBox.x1 - a.targetBox.x1) * t,
-                y1 = a.targetBox.y1 + (b.targetBox.y1 - a.targetBox.y1) * t,
-                x2 = a.targetBox.x2 + (b.targetBox.x2 - a.targetBox.x2) * t,
-                y2 = a.targetBox.y2 + (b.targetBox.y2 - a.targetBox.y2) * t,
-            )
+
+        val t = ((outputPtsUs - a.outputPtsUs).toDouble() / outputGapUs.toDouble()).coerceIn(0.0, 1.0)
+        val tf = t.toFloat()
+        out.sourcePtsUs = a.sourcePtsUs + kotlin.math.round(sourceGapUs.toDouble() * t).toLong()
+        out.outputPtsUs = outputPtsUs
+        out.cropCx = a.crop.cx + (b.crop.cx - a.crop.cx) * tf
+        out.cropCy = a.crop.cy + (b.crop.cy - a.crop.cy) * tf
+        out.cropCw = a.crop.cw + (b.crop.cw - a.crop.cw) * tf
+        out.cropCh = a.crop.ch + (b.crop.ch - a.crop.ch) * tf
+        val ta = a.targetBox
+        val tb = b.targetBox
+        if (ta != null && tb != null) {
+            out.hasTargetBox = true
+            out.targetX1 = ta.x1 + (tb.x1 - ta.x1) * tf
+            out.targetY1 = ta.y1 + (tb.y1 - ta.y1) * tf
+            out.targetX2 = ta.x2 + (tb.x2 - ta.x2) * tf
+            out.targetY2 = ta.y2 + (tb.y2 - ta.y2) * tf
         } else {
-            a.targetBox ?: b.targetBox
+            val single = ta ?: tb
+            if (single != null) {
+                out.hasTargetBox = true
+                out.targetX1 = single.x1
+                out.targetY1 = single.y1
+                out.targetX2 = single.x2
+                out.targetY2 = single.y2
+            } else {
+                out.hasTargetBox = false
+            }
         }
-        return CropKeyframe(
-            sourcePtsUs = a.sourcePtsUs + kotlin.math.round((b.sourcePtsUs - a.sourcePtsUs) * t).toLong(),
-            outputPtsUs = outputPtsUs,
-            crop = a.crop.lerpTo(b.crop, t),
-            targetBox = interpTarget,
-            mode = a.mode,
-            blendWeight = a.blendWeight + (b.blendWeight - a.blendWeight) * t,
-        )
+        out.mode = a.mode
+        out.blendWeight = a.blendWeight + (b.blendWeight - a.blendWeight) * tf
     }
 
     /**
-     * Evaluates the interpolated [CropKeyframe] at [sourcePtsUs] (used by live ExoPlayer preview
+     * Zero-allocation O(log N) evaluation at [sourcePtsUs] (used by live ExoPlayer preview
      * playing the raw uncut source video).
      */
-    fun evaluateAtSourcePtsUs(sourcePtsUs: PtsUs): CropKeyframe {
+    fun evaluateSourceInto(sourcePtsUs: PtsUs, out: MutableKeyframeSample) {
         require(keyframes.isNotEmpty()) { "EdlPlan has no keyframes" }
-        if (sourcePtsUs <= keyframes.first().sourcePtsUs) return keyframes.first()
-        if (sourcePtsUs >= keyframes.last().sourcePtsUs) return keyframes.last()
+        val first = keyframes.first()
+        if (sourcePtsUs <= first.sourcePtsUs) {
+            out.copyFrom(first)
+            return
+        }
+        val last = keyframes.last()
+        if (sourcePtsUs >= last.sourcePtsUs) {
+            out.copyFrom(last)
+            return
+        }
 
         var lo = 0
         var hi = keyframes.lastIndex
@@ -148,33 +227,79 @@ data class EdlPlan(
             when {
                 midPts < sourcePtsUs -> lo = mid + 1
                 midPts > sourcePtsUs -> hi = mid - 1
-                else -> return keyframes[mid]
+                else -> {
+                    out.copyFrom(keyframes[mid])
+                    return
+                }
             }
         }
         val a = keyframes[hi]
         val b = keyframes[lo]
-        val span = b.sourcePtsUs - a.sourcePtsUs
-        if (a.mode != b.mode || span <= 0L || span > 120_000L) {
-            return if (sourcePtsUs - a.sourcePtsUs <= b.sourcePtsUs - sourcePtsUs) a else b
+        val sourceGapUs = b.sourcePtsUs - a.sourcePtsUs
+        val outputGapUs = b.outputPtsUs - a.outputPtsUs
+        val isCutDiscontinuity = abs(sourceGapUs - outputGapUs) > CUT_DISCONTINUITY_TOL_US
+        if (a.mode != b.mode || sourceGapUs <= 0L || isCutDiscontinuity) {
+            out.copyFrom(if (sourcePtsUs - a.sourcePtsUs <= b.sourcePtsUs - sourcePtsUs) a else b)
+            return
         }
-        val t = ((sourcePtsUs - a.sourcePtsUs).toDouble() / span.toDouble()).toFloat().coerceIn(0f, 1f)
-        val interpTarget = if (a.targetBox != null && b.targetBox != null) {
-            BoxPx(
-                x1 = a.targetBox.x1 + (b.targetBox.x1 - a.targetBox.x1) * t,
-                y1 = a.targetBox.y1 + (b.targetBox.y1 - a.targetBox.y1) * t,
-                x2 = a.targetBox.x2 + (b.targetBox.x2 - a.targetBox.x2) * t,
-                y2 = a.targetBox.y2 + (b.targetBox.y2 - a.targetBox.y2) * t,
-            )
+
+        val t = ((sourcePtsUs - a.sourcePtsUs).toDouble() / sourceGapUs.toDouble()).coerceIn(0.0, 1.0)
+        val tf = t.toFloat()
+        out.sourcePtsUs = sourcePtsUs
+        out.outputPtsUs = a.outputPtsUs + kotlin.math.round(outputGapUs.toDouble() * t).toLong()
+        out.cropCx = a.crop.cx + (b.crop.cx - a.crop.cx) * tf
+        out.cropCy = a.crop.cy + (b.crop.cy - a.crop.cy) * tf
+        out.cropCw = a.crop.cw + (b.crop.cw - a.crop.cw) * tf
+        out.cropCh = a.crop.ch + (b.crop.ch - a.crop.ch) * tf
+        val ta = a.targetBox
+        val tb = b.targetBox
+        if (ta != null && tb != null) {
+            out.hasTargetBox = true
+            out.targetX1 = ta.x1 + (tb.x1 - ta.x1) * tf
+            out.targetY1 = ta.y1 + (tb.y1 - ta.y1) * tf
+            out.targetX2 = ta.x2 + (tb.x2 - ta.x2) * tf
+            out.targetY2 = ta.y2 + (tb.y2 - ta.y2) * tf
         } else {
-            a.targetBox ?: b.targetBox
+            val single = ta ?: tb
+            if (single != null) {
+                out.hasTargetBox = true
+                out.targetX1 = single.x1
+                out.targetY1 = single.y1
+                out.targetX2 = single.x2
+                out.targetY2 = single.y2
+            } else {
+                out.hasTargetBox = false
+            }
         }
-        return CropKeyframe(
-            sourcePtsUs = sourcePtsUs,
-            outputPtsUs = a.outputPtsUs + kotlin.math.round((b.outputPtsUs - a.outputPtsUs) * t).toLong(),
-            crop = a.crop.lerpTo(b.crop, t),
-            targetBox = interpTarget,
-            mode = a.mode,
-            blendWeight = a.blendWeight + (b.blendWeight - a.blendWeight) * t,
-        )
+        out.mode = a.mode
+        out.blendWeight = a.blendWeight + (b.blendWeight - a.blendWeight) * tf
+    }
+
+    /** Convenience allocating wrapper (for tests & UI overlays, not GL hot loops). */
+    fun evaluateAtOutputPtsUs(outputPtsUs: PtsUs): CropKeyframe {
+        val sample = MutableKeyframeSample()
+        evaluateOutputInto(outputPtsUs, sample)
+        return sample.toKeyframe()
+    }
+
+    /** Convenience allocating wrapper (for tests & UI overlays, not GL hot loops). */
+    fun evaluateAtSourcePtsUs(sourcePtsUs: PtsUs): CropKeyframe {
+        val sample = MutableKeyframeSample()
+        evaluateSourceInto(sourcePtsUs, sample)
+        return sample.toKeyframe()
+    }
+
+    private fun MutableKeyframeSample.toKeyframe(): CropKeyframe = CropKeyframe(
+        sourcePtsUs = sourcePtsUs,
+        outputPtsUs = outputPtsUs,
+        crop = CropRectPx(cropCx, cropCy, cropCw, cropCh),
+        targetBox = if (hasTargetBox) BoxPx(targetX1, targetY1, targetX2, targetY2) else null,
+        mode = mode,
+        blendWeight = blendWeight,
+    )
+
+    companion object {
+        /** Any mismatch > 5ms between source delta and output delta indicates an EDL cut boundary. */
+        private const val CUT_DISCONTINUITY_TOL_US: Long = 5_000L
     }
 }
