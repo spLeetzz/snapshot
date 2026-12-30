@@ -81,6 +81,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -91,8 +92,8 @@ import app.snapshot.model.Detection
 import app.snapshot.model.EdlPlan
 import app.snapshot.model.FrameRenderMode
 import app.snapshot.model.TargetAnchor
-import app.snapshot.model.TrackingMode
 import app.snapshot.ui.theme.LocalSnapshotPalette
+import app.snapshot.worker.PipelineRegistry
 import app.snapshot.worker.QueuedJobRecord
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -108,7 +109,7 @@ data class TimelineSpan(
     val absent: Boolean,
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, UnstableApi::class)
 @Composable
 fun FocusStudioScreen(
     state: StudioUiState,
@@ -124,6 +125,9 @@ fun FocusStudioScreen(
     val context = LocalContext.current
     val palette = LocalSnapshotPalette.current
     val video = state.video
+    val previewBundle = remember {
+        runCatching { PipelineRegistry.factory?.invoke(context) }.getOrNull()
+    }
 
     val exoPlayer = remember(video.uri) {
         ExoPlayer.Builder(context).build().apply {
@@ -145,6 +149,7 @@ fun FocusStudioScreen(
     var dragStart by remember { mutableStateOf<Offset?>(null) }
     var dragEnd by remember { mutableStateOf<Offset?>(null) }
     var showAdvanced by remember { mutableStateOf(false) }
+    var previewEnabled by remember { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     DisposableEffect(exoPlayer) {
@@ -194,6 +199,29 @@ fun FocusStudioScreen(
         ?: durationUs.takeIf { it > 0L }
         ?: 1L
     val spans = remember(readyEdl, sourceDurationUs) { buildTimelineSpans(readyEdl, sourceDurationUs) }
+    val canPreview = readyEdl != null && state.anchors.isNotEmpty()
+    val previewActive = previewEnabled && canPreview
+    val liveKeyframe = remember(readyEdl, currentPtsUs, previewActive) {
+        if (readyEdl != null && !previewActive) readyEdl.evaluateAtSourcePtsUs(currentPtsUs) else null
+    }
+    LaunchedEffect(canPreview) {
+        if (!canPreview) previewEnabled = false
+    }
+    LaunchedEffect(previewActive, readyEdl) {
+        val position = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val wasPlaying = exoPlayer.playWhenReady
+        val effect = if (previewActive && readyEdl != null) {
+            runCatching { previewBundle?.previewEffectFactory?.invoke(readyEdl) }.getOrNull()
+        } else {
+            null
+        }
+        exoPlayer.setVideoEffects(if (effect != null) listOf(effect) else emptyList())
+        if (exoPlayer.playbackState != Player.STATE_IDLE) {
+            exoPlayer.prepare()
+            exoPlayer.seekTo(position)
+            exoPlayer.playWhenReady = wasPlaying
+        }
+    }
     val detections = detectionsProvider(currentPtsUs)
     val aspect = if (videoWidth > 0 && videoHeight > 0) {
         videoWidth.toFloat() / videoHeight.toFloat()
@@ -273,10 +301,12 @@ fun FocusStudioScreen(
                                     val srcX = (offset.x / size.width) * w
                                     val srcY = (offset.y / size.height) * h
                                     val ptsUs = latestPtsUs.value
-                                    val hit = latestDetections.value.firstOrNull { detection ->
-                                        srcX >= detection.box.x1 && srcX <= detection.box.x2 &&
-                                            srcY >= detection.box.y1 && srcY <= detection.box.y2
-                                    }
+                                    val hit = latestDetections.value
+                                        .filter { detection ->
+                                            srcX >= detection.box.x1 && srcX <= detection.box.x2 &&
+                                                srcY >= detection.box.y1 && srcY <= detection.box.y2
+                                        }
+                                        .minByOrNull { it.box.area }
                                     if (hit != null) {
                                         latestOnAddAnchor.value(
                                             TargetAnchor(
@@ -381,7 +411,10 @@ fun FocusStudioScreen(
                             }
                         }
                         val anchorColor = if (state.controls.inverseRedact) palette.cutRed else palette.lockGreen
+                        val currentPts = latestPtsUs.value
                         for (anchor in state.anchors) {
+                            val nearCurrentFrame = readyEdl == null || abs(anchor.ptsUs - currentPts) <= 500_000L
+                            if (!nearCurrentFrame) continue
                             val left = anchor.box.x1 * sx
                             val top = anchor.box.y1 * sy
                             val right = anchor.box.x2 * sx
@@ -400,6 +433,42 @@ fun FocusStudioScreen(
                                     cornerRadius = CornerRadius(10.dp.toPx()),
                                     style = Stroke(width = 2.5.dp.toPx()),
                                 )
+                            }
+                        }
+                        val keyframe = liveKeyframe
+                        if (keyframe != null) {
+                            val crop = keyframe.crop
+                            val cropLeft = crop.x1 * sx
+                            val cropTop = crop.y1 * sy
+                            val cropRight = crop.x2 * sx
+                            val cropBottom = crop.y2 * sy
+                            if (cropRight > cropLeft && cropBottom > cropTop) {
+                                drawRoundRect(
+                                    color = palette.detectionStroke,
+                                    topLeft = Offset(cropLeft, cropTop),
+                                    size = Size(cropRight - cropLeft, cropBottom - cropTop),
+                                    cornerRadius = CornerRadius(8.dp.toPx()),
+                                    style = Stroke(
+                                        width = 2.dp.toPx(),
+                                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f),
+                                    ),
+                                )
+                            }
+                            val targetBox = keyframe.targetBox
+                            if (targetBox != null) {
+                                val tLeft = targetBox.x1 * sx
+                                val tTop = targetBox.y1 * sy
+                                val tRight = targetBox.x2 * sx
+                                val tBottom = targetBox.y2 * sy
+                                if (tRight > tLeft && tBottom > tTop) {
+                                    drawRoundRect(
+                                        color = anchorColor,
+                                        topLeft = Offset(tLeft, tTop),
+                                        size = Size(tRight - tLeft, tBottom - tTop),
+                                        cornerRadius = CornerRadius(8.dp.toPx()),
+                                        style = Stroke(width = 2.dp.toPx()),
+                                    )
+                                }
                             }
                         }
                         val start = dragStart
@@ -470,6 +539,13 @@ fun FocusStudioScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+
+            SourcePreviewToggle(
+                enabled = canPreview,
+                previewActive = previewActive,
+                onSelect = { previewEnabled = it },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
 
             if (readyEdl != null && readyEdl.anomalies.isNotEmpty()) {
                 LazyRow(
@@ -783,6 +859,56 @@ private fun TimelineScrubber(
                     radius = 3.dp.toPx(),
                     center = Offset(playX, centerY),
                 )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SourcePreviewToggle(
+    enabled: Boolean,
+    previewActive: Boolean,
+    onSelect: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val options = listOf(
+        false to stringResource(R.string.mode_source),
+        true to stringResource(R.string.mode_preview),
+    )
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        for ((preview, label) in options) {
+            val selected = preview == previewActive
+            Surface(
+                onClick = { onSelect(preview) },
+                enabled = enabled,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(8.dp),
+                color = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                contentColor = when {
+                    !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                    selected -> MaterialTheme.colorScheme.onPrimary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            ) {
+                Box(
+                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }

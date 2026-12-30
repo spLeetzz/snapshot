@@ -23,6 +23,8 @@
     <string name="retry">Try again</string>
     <string name="play">Play</string>
     <string name="pause">Pause</string>
+    <string name="mode_source">Source</string>
+    <string name="mode_preview">Preview</string>
     <string name="policy_header">When your target leaves the frame</string>
     <string name="policy_trim">Trim Dead Air</string>
     <string name="policy_keep_music">Keep Music</string>

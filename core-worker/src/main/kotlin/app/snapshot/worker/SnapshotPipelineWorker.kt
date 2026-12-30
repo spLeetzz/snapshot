@@ -11,9 +11,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
+import androidx.media3.common.Effect
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import app.snapshot.model.EdlPlan
 import app.snapshot.model.EdlPlanner
 import app.snapshot.model.JobStage
 import app.snapshot.model.ProxyAnalyzer
@@ -43,6 +45,10 @@ class PipelineBundle(
     val proxyAnalyzer: ProxyAnalyzer,
     val edlPlanner: EdlPlanner,
     val renderPipeline: RenderPipeline,
+    /** Builds the live Media3 [Effect] for the studio preview from the current [EdlPlan]. */
+    val previewEffectFactory: ((EdlPlan) -> Effect)? = null,
+    /** Receives thermal pacing changes so Pass 1 stride can adapt dynamically on hot devices. */
+    val onThermalPacingChanged: ((ThermalPacing) -> Unit)? = null,
 )
 
 object PipelineRegistry {
@@ -148,7 +154,7 @@ class SnapshotPipelineWorker(
         ensureNotificationChannel(context)
         val cacheFile = TrackCacheFiles.fileFor(context, request.sourceUri)
         val startedAtMs = SystemClock.elapsedRealtime()
-        val reporter = JobProgressReporter(context, store, jobId, startedAtMs)
+        val reporter = JobProgressReporter(context, store, jobId, startedAtMs, bundle.onThermalPacingChanged)
         reporter.setStage(JobStage.ANALYZING_PASS1)
         val notifyMutex = Mutex()
         var foregroundStarted = false
@@ -381,6 +387,7 @@ private class JobProgressReporter(
     private val store: JobStateStore,
     private val jobId: String,
     private val startedAtMs: Long,
+    private val onThermalPacingChanged: ((ThermalPacing) -> Unit)? = null,
 ) {
     @Volatile
     private var stage: JobStage = JobStage.QUEUED
@@ -412,6 +419,14 @@ private class JobProgressReporter(
     fun startPump(scope: CoroutineScope, updateForeground: suspend (QueuedJobRecord) -> Unit): Job = scope.launch {
         var lastThermalPollMs = SystemClock.elapsedRealtime()
         var pacing = ThermalPacer.currentPacing(context)
+        var reportedPacing: ThermalPacing? = null
+        fun reportPacing(current: ThermalPacing) {
+            if (current != reportedPacing) {
+                reportedPacing = current
+                runCatching { onThermalPacingChanged?.invoke(current) }
+            }
+        }
+        reportPacing(pacing)
         var lastStage = JobStage.QUEUED
         var lastPercent = -1
         var lastEta: Int? = null
@@ -420,6 +435,7 @@ private class JobProgressReporter(
             if (nowMs - lastThermalPollMs >= THERMAL_POLL_INTERVAL_MS) {
                 pacing = ThermalPacer.currentPacing(context)
                 lastThermalPollMs = nowMs
+                reportPacing(pacing)
             }
             val currentStage = stage
             val overall = overallProgress(currentStage, stageFraction)

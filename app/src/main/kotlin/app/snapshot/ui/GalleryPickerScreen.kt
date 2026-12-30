@@ -80,8 +80,8 @@ fun GalleryPickerScreen(
     val context = LocalContext.current
     val galleryState by viewModel.galleryState.collectAsState()
     val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { granted -> viewModel.onMediaPermissionResult(granted) }
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { result -> viewModel.onMediaPermissionResult(result.values.any { it }) }
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { }
@@ -123,7 +123,7 @@ fun GalleryPickerScreen(
         ) {
             when (val state = galleryState) {
                 GalleryUiState.PermissionRequired -> PermissionPrompt(
-                    onRequest = { permissionLauncher.launch(viewModel.mediaPermission()) },
+                    onRequest = { permissionLauncher.launch(viewModel.mediaPermissions()) },
                     onOpenSettings = { openAppSettings(context) },
                 )
                 GalleryUiState.Loading -> CircularProgressIndicator(
