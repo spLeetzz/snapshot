@@ -10,14 +10,19 @@ private const val MIN_DT_US = 1_000L
 private const val MAX_DT_US = 500_000L
 private const val MIN_BOX_SIZE_PX = 1f
 private const val INITIAL_SCRATCH_CAPACITY = 16
+private const val VELOCITY_EMA_ALPHA = 0.45f
+private const val UNMATCHED_POSITION_VELOCITY_DAMPING = 0.85f
+private const val UNMATCHED_SIZE_VELOCITY_DAMPING = 0.5f
 
 /**
  * Lightweight VFR-safe online multi-object tracker assigning stable `trackId`s.
  *
- * Each track carries a constant-velocity state `[cx, cy, w, h, vx, vy, vw, vh]` in source pixels
- * and pixels/second, predicted using true microsecond deltas
+ * Each track carries a class-aware constant-velocity state `[cx, cy, w, h, vx, vy, vw, vh]` in
+ * source pixels and pixels/second, predicted using true microsecond deltas
  * `dtSec = ((ptsUs - prevPtsUs).coerceIn(1_000L, 500_000L)) / 1_000_000f` — never a fixed frame
- * index. Association is two-stage ByteTrack-style greedy IoU matching:
+ * index. Velocities are EMA-smoothed (`alpha = 0.45`) and damped on unmatched frames so VFR
+ * jitter cannot fling a coasted box away during occlusion. Association is two-stage ByteTrack-style
+ * greedy IoU matching within the same `classId`:
  *
  *  1. High-confidence detections (`>= confHigh`) against all live tracks (`IoU >= 0.25`).
  *  2. Remaining low-confidence detections (`>= confLow`) against tracks unmatched in stage 1
@@ -123,8 +128,10 @@ class OnlineAssocTracker(
                 val detBox = detections[detIdx].box
                 var bestTrack = -1
                 var bestIou = -1f
+                val detClassId = detections[detIdx].classId
                 for (ti in 0 until trackCount) {
                     if (trackMatched[ti]) continue
+                    if (tracks[ti].classId != detClassId) continue
                     val iou = iouWithBounds(trackBounds, ti * 4, detBox)
                     if (iou >= iouThresholdHigh && iou > bestIou) {
                         bestIou = iou
@@ -141,8 +148,10 @@ class OnlineAssocTracker(
                 val detBox = detections[detIdx].box
                 var bestTrack = -1
                 var bestIou = -1f
+                val detClassId = detections[detIdx].classId
                 for (ti in 0 until trackCount) {
                     if (trackMatched[ti]) continue
+                    if (tracks[ti].classId != detClassId) continue
                     val iou = iouWithBounds(trackBounds, ti * 4, detBox)
                     if (iou >= iouThresholdLow && iou > bestIou) {
                         bestIou = iou
@@ -152,6 +161,15 @@ class OnlineAssocTracker(
                 if (bestTrack >= 0) {
                     matchedTrackOfDet[detIdx] = bestTrack
                     trackMatched[bestTrack] = true
+                }
+            }
+            for (ti in 0 until trackCount) {
+                if (!trackMatched[ti]) {
+                    val tr = tracks[ti]
+                    tr.vx *= UNMATCHED_POSITION_VELOCITY_DAMPING
+                    tr.vy *= UNMATCHED_POSITION_VELOCITY_DAMPING
+                    tr.vw *= UNMATCHED_SIZE_VELOCITY_DAMPING
+                    tr.vh *= UNMATCHED_SIZE_VELOCITY_DAMPING
                 }
             }
         }
@@ -166,7 +184,7 @@ class OnlineAssocTracker(
                 out.add(Detection(tr.id, det.classId, det.box, det.confidence, null))
             } else if (det.confidence >= confHigh) {
                 val id = nextTrackId++
-                tracks.add(Track(id = id, box = det.box, ptsUs = ptsUs))
+                tracks.add(Track(id = id, classId = det.classId, box = det.box, ptsUs = ptsUs))
                 out.add(Detection(id, det.classId, det.box, det.confidence, null))
             }
         }
@@ -181,10 +199,22 @@ class OnlineAssocTracker(
         val detH = max(box.height, MIN_BOX_SIZE_PX)
         val elapsedUs = (ptsUs - track.lastObsPtsUs).coerceIn(MIN_DT_US, MAX_DT_US)
         val elapsedSec = elapsedUs / 1_000_000f
-        track.vx = (detCx - track.lastObsCx) / elapsedSec
-        track.vy = (detCy - track.lastObsCy) / elapsedSec
-        track.vw = (detW - track.lastObsW) / elapsedSec
-        track.vh = (detH - track.lastObsH) / elapsedSec
+        val rawVx = (detCx - track.lastObsCx) / elapsedSec
+        val rawVy = (detCy - track.lastObsCy) / elapsedSec
+        val rawVw = (detW - track.lastObsW) / elapsedSec
+        val rawVh = (detH - track.lastObsH) / elapsedSec
+        if (!track.hasVelocity) {
+            track.vx = rawVx
+            track.vy = rawVy
+            track.vw = rawVw
+            track.vh = rawVh
+            track.hasVelocity = true
+        } else {
+            track.vx = VELOCITY_EMA_ALPHA * rawVx + (1f - VELOCITY_EMA_ALPHA) * track.vx
+            track.vy = VELOCITY_EMA_ALPHA * rawVy + (1f - VELOCITY_EMA_ALPHA) * track.vy
+            track.vw = VELOCITY_EMA_ALPHA * rawVw + (1f - VELOCITY_EMA_ALPHA) * track.vw
+            track.vh = VELOCITY_EMA_ALPHA * rawVh + (1f - VELOCITY_EMA_ALPHA) * track.vh
+        }
         track.cx = detCx
         track.cy = detCy
         track.w = detW
@@ -283,6 +313,7 @@ class OnlineAssocTracker(
 
     private class Track(
         val id: Int,
+        var classId: Int,
         box: BoxPx,
         ptsUs: PtsUs,
     ) {
@@ -294,6 +325,7 @@ class OnlineAssocTracker(
         var vy: Float = 0f
         var vw: Float = 0f
         var vh: Float = 0f
+        var hasVelocity: Boolean = false
         var lastObsCx: Float = box.cx
         var lastObsCy: Float = box.cy
         var lastObsW: Float = max(box.width, MIN_BOX_SIZE_PX)

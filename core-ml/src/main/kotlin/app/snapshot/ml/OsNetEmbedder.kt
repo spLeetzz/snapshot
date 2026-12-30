@@ -174,6 +174,26 @@ class OsNetEmbedder(
     }
 
     /**
+     * Fast path for Pass 1 GPU-cropped re-ID buffers: embeds three `128x256` RGBA8888 crops
+     * (4 bytes per pixel at offset 0, alpha ignored) directly into the pre-allocated model input
+     * buffer without allocating or copying intermediate RGB buffers.
+     */
+    fun embedTripletFromRgba128x256(
+        upperRgba: ByteBuffer,
+        headRgba: ByteBuffer,
+        fullRgba: ByteBuffer,
+    ): EmbeddingTriplet {
+        check(!closed) { "OsNetEmbedder is closed" }
+        requireRgba128x256Buffer(upperRgba, "upperRgba")
+        requireRgba128x256Buffer(headRgba, "headRgba")
+        requireRgba128x256Buffer(fullRgba, "fullRgba")
+        val upper = embedOneFromRgba128x256(upperRgba)
+        val head = embedOneFromRgba128x256(headRgba)
+        val full = embedOneFromRgba128x256(fullRgba)
+        return EmbeddingTriplet(embeddingDim, upper, head, full)
+    }
+
+    /**
      * Computes adaptive upper/head/full crops for [box] and embeds them directly from an
      * RGBA8888 upright frame buffer (`frameWidth x frameHeight`, 4 bytes per pixel at offset 0).
      */
@@ -218,8 +238,20 @@ class OsNetEmbedder(
         }
     }
 
+    private fun requireRgba128x256Buffer(buffer: ByteBuffer, name: String) {
+        require(buffer.capacity() >= RGBA_CROP_BYTES) {
+            "$name buffer too small: capacity=${buffer.capacity()}, required=$RGBA_CROP_BYTES " +
+                "(${INPUT_WIDTH}x${INPUT_HEIGHT}x4 RGBA)"
+        }
+    }
+
     private fun embedOneFromRgb(rgb: ByteBuffer): ShortArray {
         fillInputFromRgb(rgb)
+        return runInferenceEncoded()
+    }
+
+    private fun embedOneFromRgba128x256(rgba: ByteBuffer): ShortArray {
+        fillInputFromRgba128x256(rgba)
         return runInferenceEncoded()
     }
 
@@ -289,6 +321,40 @@ class OsNetEmbedder(
                 inputBuffer.put((g * gMul + gAdd).roundToInt().coerceIn(minQ, maxQ).toByte())
                 inputBuffer.put((b * bMul + bAdd).roundToInt().coerceIn(minQ, maxQ).toByte())
                 src += 3
+            }
+            inputBuffer.clear()
+        }
+    }
+
+    private fun fillInputFromRgba128x256(rgba: ByteBuffer) {
+        val pixels = INPUT_WIDTH * INPUT_HEIGHT
+        val fb = inputFloatBuffer
+        if (fb != null) {
+            fb.position(0)
+            var src = 0
+            for (i in 0 until pixels) {
+                val r = rgba.get(src).toInt() and 0xFF
+                val g = rgba.get(src + 1).toInt() and 0xFF
+                val b = rgba.get(src + 2).toInt() and 0xFF
+                fb.put(r * rMul + rAdd)
+                fb.put(g * gMul + gAdd)
+                fb.put(b * bMul + bAdd)
+                src += 4
+            }
+            inputBuffer.clear()
+        } else {
+            inputBuffer.position(0)
+            val minQ = inputQuantMin
+            val maxQ = inputQuantMax
+            var src = 0
+            for (i in 0 until pixels) {
+                val r = rgba.get(src).toInt() and 0xFF
+                val g = rgba.get(src + 1).toInt() and 0xFF
+                val b = rgba.get(src + 2).toInt() and 0xFF
+                inputBuffer.put((r * rMul + rAdd).roundToInt().coerceIn(minQ, maxQ).toByte())
+                inputBuffer.put((g * gMul + gAdd).roundToInt().coerceIn(minQ, maxQ).toByte())
+                inputBuffer.put((b * bMul + bAdd).roundToInt().coerceIn(minQ, maxQ).toByte())
+                src += 4
             }
             inputBuffer.clear()
         }
@@ -392,6 +458,7 @@ class OsNetEmbedder(
 
         private const val EARLY_EMBED_APPEARANCES: Int = 3
         private const val RGB_CROP_BYTES: Int = INPUT_WIDTH * INPUT_HEIGHT * 3
+        private const val RGBA_CROP_BYTES: Int = INPUT_WIDTH * INPUT_HEIGHT * 4
 
         private const val MEAN_R: Float = 0.485f
         private const val MEAN_G: Float = 0.456f

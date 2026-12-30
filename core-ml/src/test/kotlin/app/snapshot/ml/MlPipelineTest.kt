@@ -499,6 +499,74 @@ class MlPipelineTest {
     }
 
     @Test
+    fun `OnlineAssocTracker matches higher-confidence detection first regardless of input order`() {
+        val trackBox = BoxPx(100f, 100f, 200f, 300f)
+        val competingBox = BoxPx(110f, 100f, 210f, 300f)
+        val highDetection = RawDetection(0, trackBox, 0.95f)
+        val lowDetection = RawDetection(0, competingBox, 0.50f)
+
+        for (lowFirst in listOf(true, false)) {
+            val tracker = OnlineAssocTracker()
+            val existingId = tracker.update(
+                0L,
+                listOf(RawDetection(0, trackBox, 0.90f)),
+            )[0].trackId
+            val detections = if (lowFirst) {
+                listOf(lowDetection, highDetection)
+            } else {
+                listOf(highDetection, lowDetection)
+            }
+            val out = tracker.update(33_000L, detections)
+            assertEquals(2, out.size)
+            val highOut = out.first { it.confidence == 0.95f }
+            val lowOut = out.first { it.confidence == 0.50f }
+            assertEquals(existingId, highOut.trackId)
+            assertTrue(lowOut.trackId != existingId)
+        }
+    }
+
+    @Test
+    fun `OnlineAssocTracker keeps overlapping different-class boxes on distinct track ids`() {
+        val personBox = BoxPx(100f, 100f, 200f, 300f)
+        val objectBox = BoxPx(110f, 100f, 210f, 300f)
+        val tracker = OnlineAssocTracker()
+        val first = tracker.update(
+            0L,
+            listOf(
+                RawDetection(0, personBox, 0.90f),
+                RawDetection(1, objectBox, 0.90f),
+            ),
+        )
+        assertEquals(2, first.size)
+        val personId = first[0].trackId
+        val objectId = first[1].trackId
+        assertTrue(personId != objectId)
+
+        val second = tracker.update(
+            33_000L,
+            listOf(
+                RawDetection(1, objectBox, 0.90f),
+                RawDetection(0, personBox, 0.90f),
+            ),
+        )
+        assertEquals(2, second.size)
+        assertEquals(objectId, second[0].trackId)
+        assertEquals(personId, second[1].trackId)
+
+        val otherTracker = OnlineAssocTracker()
+        val onlyPersonId = otherTracker.update(
+            0L,
+            listOf(RawDetection(0, personBox, 0.90f)),
+        )[0].trackId
+        val intruder = otherTracker.update(
+            33_000L,
+            listOf(RawDetection(1, objectBox, 0.90f)),
+        )
+        assertEquals(1, intruder.size)
+        assertTrue(intruder[0].trackId != onlyPersonId)
+    }
+
+    @Test
     fun `OnlineAssocTracker rejects non-monotonic ptsUs`() {
         val tracker = OnlineAssocTracker()
         tracker.update(100_000L, emptyList())
