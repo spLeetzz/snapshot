@@ -87,6 +87,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import app.snapshot.R
+import app.snapshot.media.io.VideoMetadataProber
 import app.snapshot.model.AbsentPolicy
 import app.snapshot.model.BoxPx
 import app.snapshot.model.Detection
@@ -96,8 +97,10 @@ import app.snapshot.model.TargetAnchor
 import app.snapshot.ui.theme.LocalSnapshotPalette
 import app.snapshot.worker.PipelineRegistry
 import app.snapshot.worker.QueuedJobRecord
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -132,6 +135,7 @@ fun FocusStudioScreen(
 
     val exoPlayer = remember(video.uri) {
         ExoPlayer.Builder(context).build().apply {
+            applyVideoEffects(this, emptyList())
             setMediaItem(MediaItem.fromUri(video.uri))
             prepare()
             playWhenReady = false
@@ -141,17 +145,32 @@ fun FocusStudioScreen(
         onDispose { exoPlayer.release() }
     }
 
-    var isPlaying by remember { mutableStateOf(false) }
-    var currentPtsUs by remember { mutableLongStateOf(0L) }
-    var durationUs by remember { mutableLongStateOf((video.durationMs * 1000L).coerceAtLeast(0L)) }
-    var videoWidth by remember { mutableIntStateOf(1080) }
-    var videoHeight by remember { mutableIntStateOf(1920) }
+    var isPlaying by remember(video.uri) { mutableStateOf(false) }
+    var currentPtsUs by remember(video.uri) { mutableLongStateOf(0L) }
+    var durationUs by remember(video.uri) { mutableLongStateOf((video.durationMs * 1000L).coerceAtLeast(0L)) }
+    var videoWidth by remember(video.uri) { mutableIntStateOf(1080) }
+    var videoHeight by remember(video.uri) { mutableIntStateOf(1920) }
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
-    var dragStart by remember { mutableStateOf<Offset?>(null) }
-    var dragEnd by remember { mutableStateOf<Offset?>(null) }
+    var dragStart by remember(video.uri) { mutableStateOf<Offset?>(null) }
+    var dragEnd by remember(video.uri) { mutableStateOf<Offset?>(null) }
     var showAdvanced by remember { mutableStateOf(false) }
-    var previewEnabled by remember { mutableStateOf(false) }
+    var previewEnabled by remember(video.uri) { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    LaunchedEffect(video.uri) {
+        val meta = withContext(Dispatchers.IO) {
+            runCatching { VideoMetadataProber.probe(context, video.uri.toString()) }.getOrNull()
+        }
+        if (meta != null) {
+            if (meta.uprightWidth > 0 && meta.uprightHeight > 0) {
+                videoWidth = meta.uprightWidth
+                videoHeight = meta.uprightHeight
+            }
+            if (meta.durationUs > 0L) {
+                durationUs = meta.durationUs
+            }
+        }
+    }
 
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
@@ -170,14 +189,8 @@ fun FocusStudioScreen(
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
-                    val rotated = videoSize.unappliedRotationDegrees == 90 || videoSize.unappliedRotationDegrees == 270
-                    if (rotated) {
-                        videoWidth = videoSize.height
-                        videoHeight = videoSize.width
-                    } else {
-                        videoWidth = videoSize.width
-                        videoHeight = videoSize.height
-                    }
+                    videoWidth = videoSize.width
+                    videoHeight = videoSize.height
                 }
             }
         }
@@ -196,6 +209,8 @@ fun FocusStudioScreen(
     }
 
     val readyEdl = (state.analysis as? StudioAnalysis.Ready)?.edl
+    val effectiveVideoWidth = readyEdl?.sourceWidth?.takeIf { it > 0 } ?: videoWidth
+    val effectiveVideoHeight = readyEdl?.sourceHeight?.takeIf { it > 0 } ?: videoHeight
     val sourceDurationUs = readyEdl?.sourceDurationUs?.takeIf { it > 0L }
         ?: durationUs.takeIf { it > 0L }
         ?: 1L
@@ -208,17 +223,19 @@ fun FocusStudioScreen(
     LaunchedEffect(canPreview) {
         if (!canPreview) previewEnabled = false
     }
+    var hasAppliedPreviewEffect by remember(exoPlayer) { mutableStateOf(false) }
     LaunchedEffect(previewActive, readyEdl) {
-        val position = exoPlayer.currentPosition.coerceAtLeast(0L)
-        val wasPlaying = exoPlayer.playWhenReady
         val effect = if (previewActive && readyEdl != null) {
             runCatching { previewBundle?.previewEffectFactory?.invoke(readyEdl) }.getOrNull()
         } else {
             null
         }
+        if (effect == null && !hasAppliedPreviewEffect) return@LaunchedEffect
+        hasAppliedPreviewEffect = effect != null
+        val position = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val wasPlaying = exoPlayer.playWhenReady
         applyVideoEffects(exoPlayer, if (effect != null) listOf(effect) else emptyList())
         if (exoPlayer.playbackState != Player.STATE_IDLE) {
-            exoPlayer.prepare()
             exoPlayer.seekTo(position)
             exoPlayer.playWhenReady = wasPlaying
         }
@@ -226,8 +243,8 @@ fun FocusStudioScreen(
     val detections = detectionsProvider(currentPtsUs)
     val aspect = if (previewActive && readyEdl != null) {
         readyEdl.outputSpec.aspectRatio
-    } else if (videoWidth > 0 && videoHeight > 0) {
-        videoWidth.toFloat() / videoHeight.toFloat()
+    } else if (effectiveVideoWidth > 0 && effectiveVideoHeight > 0) {
+        effectiveVideoWidth.toFloat() / effectiveVideoHeight.toFloat()
     } else {
         9f / 16f
     }
@@ -238,8 +255,8 @@ fun FocusStudioScreen(
     }
 
     val latestPtsUs = rememberUpdatedState(currentPtsUs)
-    val latestVideoWidth = rememberUpdatedState(videoWidth)
-    val latestVideoHeight = rememberUpdatedState(videoHeight)
+    val latestVideoWidth = rememberUpdatedState(effectiveVideoWidth)
+    val latestVideoHeight = rememberUpdatedState(effectiveVideoHeight)
     val latestDetections = rememberUpdatedState(detections)
     val latestStageSize = rememberUpdatedState(stageSize)
     val latestOnAddAnchor = rememberUpdatedState(onAddAnchor)
@@ -390,11 +407,14 @@ fun FocusStudioScreen(
                         factory = { ctx ->
                             PlayerView(ctx).apply {
                                 setUseController(false)
-                                setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT)
+                                setPlayerViewResizeMode(this, fill = true)
                                 player = exoPlayer
                             }
                         },
-                        update = { view -> view.player = exoPlayer },
+                        update = { view ->
+                            view.player = exoPlayer
+                            setPlayerViewResizeMode(view, fill = true)
+                        },
                         modifier = Modifier.matchParentSize(),
                     )
                     Canvas(modifier = Modifier.matchParentSize()) {
@@ -1150,6 +1170,15 @@ private fun addSpan(spans: MutableList<TimelineSpan>, startUs: Long, endUs: Long
 @androidx.annotation.OptIn(UnstableApi::class)
 private fun applyVideoEffects(player: ExoPlayer, effects: List<Effect>) {
     player.setVideoEffects(effects)
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+private fun setPlayerViewResizeMode(view: PlayerView, fill: Boolean) {
+    view.resizeMode = if (fill) {
+        AspectRatioFrameLayout.RESIZE_MODE_FILL
+    } else {
+        AspectRatioFrameLayout.RESIZE_MODE_FIT
+    }
 }
 
 private fun formatPtsUs(ptsUs: Long): String {

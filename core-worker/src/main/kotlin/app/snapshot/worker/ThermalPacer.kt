@@ -52,8 +52,9 @@ object ThermalPacer {
             PowerManager.THERMAL_STATUS_NONE
         }
         val headroom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val value = powerManager.getThermalHeadroom(HEADROOM_WINDOW_SEC)
-            if (value.isNaN() || value.isInfinite()) null else value
+            runCatching { powerManager.getThermalHeadroom(HEADROOM_WINDOW_SEC) }
+                .getOrNull()
+                ?.takeIf { !it.isNaN() && !it.isInfinite() }
         } else {
             null
         }

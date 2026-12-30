@@ -128,10 +128,11 @@ class EglProxySurface(
             }
             frameAvailable = false
         }
-        ensureEglCurrent()
-        val texture = surfaceTexture ?: throw IllegalStateException("EglProxySurface is closed")
-        texture.updateTexImage()
-        texture.getTransformMatrix(stMatrix)
+        withEglCurrent {
+            val texture = surfaceTexture ?: throw IllegalStateException("EglProxySurface is closed")
+            texture.updateTexImage()
+            texture.getTransformMatrix(stMatrix)
+        }
         return true
     }
 
@@ -141,25 +142,26 @@ class EglProxySurface(
      */
     fun renderProxy(): ByteBuffer {
         checkOpen()
-        ensureEglCurrent()
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, proxyFbo)
-        GLES20.glViewport(0, 0, PROXY_SIZE, PROXY_SIZE)
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-        GLES20.glViewport(proxyViewportX, proxyViewportY, proxyViewportW, proxyViewportH)
-        drawQuad(fullTexCoords)
-        proxyBuffer.clear()
-        GLES20.glReadPixels(
-            0,
-            0,
-            PROXY_SIZE,
-            PROXY_SIZE,
-            GLES20.GL_RGBA,
-            GLES20.GL_UNSIGNED_BYTE,
-            proxyBuffer,
-        )
-        proxyBuffer.position(0)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        withEglCurrent {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, proxyFbo)
+            GLES20.glViewport(0, 0, PROXY_SIZE, PROXY_SIZE)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            GLES20.glViewport(proxyViewportX, proxyViewportY, proxyViewportW, proxyViewportH)
+            drawQuad(fullTexCoords)
+            proxyBuffer.clear()
+            GLES20.glReadPixels(
+                0,
+                0,
+                PROXY_SIZE,
+                PROXY_SIZE,
+                GLES20.GL_RGBA,
+                GLES20.GL_UNSIGNED_BYTE,
+                proxyBuffer,
+            )
+            proxyBuffer.position(0)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        }
         return proxyBuffer
     }
 
@@ -178,7 +180,6 @@ class EglProxySurface(
         val y2 = box.y2.coerceIn(y1, maxH)
         if (x2 - x1 <= MIN_CROP_PX || y2 - y1 <= MIN_CROP_PX) return null
 
-        ensureEglCurrent()
         val u0 = x1 / maxW
         val u1 = x2 / maxW
         val vTop = 1f - y1 / maxH
@@ -190,21 +191,23 @@ class EglProxySurface(
         cropTexCoords.put(u1).put(vTop)
         cropTexCoords.position(0)
 
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, reidFbo)
-        GLES20.glViewport(0, 0, REID_CROP_WIDTH, REID_CROP_HEIGHT)
-        drawQuad(cropTexCoords)
-        reidBuffer.clear()
-        GLES20.glReadPixels(
-            0,
-            0,
-            REID_CROP_WIDTH,
-            REID_CROP_HEIGHT,
-            GLES20.GL_RGBA,
-            GLES20.GL_UNSIGNED_BYTE,
-            reidBuffer,
-        )
-        reidBuffer.position(0)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        withEglCurrent {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, reidFbo)
+            GLES20.glViewport(0, 0, REID_CROP_WIDTH, REID_CROP_HEIGHT)
+            drawQuad(cropTexCoords)
+            reidBuffer.clear()
+            GLES20.glReadPixels(
+                0,
+                0,
+                REID_CROP_WIDTH,
+                REID_CROP_HEIGHT,
+                GLES20.GL_RGBA,
+                GLES20.GL_UNSIGNED_BYTE,
+                reidBuffer,
+            )
+            reidBuffer.position(0)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        }
         return reidBuffer
     }
 
@@ -236,16 +239,27 @@ class EglProxySurface(
         }
 
         if (display != EGL14.EGL_NO_DISPLAY) {
+            val prevDisplay = EGL14.eglGetCurrentDisplay()
+            val prevDraw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
+            val prevRead = EGL14.eglGetCurrentSurface(EGL14.EGL_READ)
+            val prevContext = EGL14.eglGetCurrentContext()
+            val preservePrev = prevContext != EGL14.EGL_NO_CONTEXT &&
+                prevContext != context &&
+                prevDisplay != EGL14.EGL_NO_DISPLAY
             try {
                 if (context != EGL14.EGL_NO_CONTEXT && pbufferSurface != EGL14.EGL_NO_SURFACE) {
                     if (EGL14.eglMakeCurrent(display, pbufferSurface, pbufferSurface, context)) {
                         deleteGlObjects()
-                        EGL14.eglMakeCurrent(
-                            display,
-                            EGL14.EGL_NO_SURFACE,
-                            EGL14.EGL_NO_SURFACE,
-                            EGL14.EGL_NO_CONTEXT,
-                        )
+                        if (preservePrev) {
+                            EGL14.eglMakeCurrent(prevDisplay, prevDraw, prevRead, prevContext)
+                        } else {
+                            EGL14.eglMakeCurrent(
+                                display,
+                                EGL14.EGL_NO_SURFACE,
+                                EGL14.EGL_NO_SURFACE,
+                                EGL14.EGL_NO_CONTEXT,
+                            )
+                        }
                     }
                 }
             } catch (_: Exception) {
@@ -273,6 +287,10 @@ class EglProxySurface(
     }
 
     private fun initEgl() {
+        val prevDisplay = EGL14.eglGetCurrentDisplay()
+        val prevDraw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
+        val prevRead = EGL14.eglGetCurrentSurface(EGL14.EGL_READ)
+        val prevContext = EGL14.eglGetCurrentContext()
         display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         if (display == EGL14.EGL_NO_DISPLAY) {
             throw IllegalStateException("eglGetDisplay failed")
@@ -290,9 +308,13 @@ class EglProxySurface(
                 "Failed to create EGL context: 0x${Integer.toHexString(EGL14.eglGetError())}",
             )
         }
-        setupGl()
-        setupSurfaceTexture()
-        setupFramebuffers()
+        try {
+            setupGl()
+            setupSurfaceTexture()
+            setupFramebuffers()
+        } finally {
+            restoreEglContext(prevDisplay, prevDraw, prevRead, prevContext)
+        }
     }
 
     private fun createContextFor(clientVersion: Int, renderableType: Int): Boolean {
@@ -545,11 +567,44 @@ class EglProxySurface(
         }
     }
 
-    private fun ensureEglCurrent() {
-        if (EGL14.eglGetCurrentContext() != context) {
+    private inline fun <T> withEglCurrent(block: () -> T): T {
+        val prevDisplay = EGL14.eglGetCurrentDisplay()
+        val prevDraw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
+        val prevRead = EGL14.eglGetCurrentSurface(EGL14.EGL_READ)
+        val prevContext = EGL14.eglGetCurrentContext()
+        val needSwitch = prevContext != context ||
+            prevDisplay != display ||
+            prevDraw != pbufferSurface ||
+            prevRead != pbufferSurface
+        if (needSwitch) {
             check(EGL14.eglMakeCurrent(display, pbufferSurface, pbufferSurface, context)) {
                 "eglMakeCurrent failed: 0x${Integer.toHexString(EGL14.eglGetError())}"
             }
+        }
+        return try {
+            block()
+        } finally {
+            if (needSwitch) {
+                restoreEglContext(prevDisplay, prevDraw, prevRead, prevContext)
+            }
+        }
+    }
+
+    private fun restoreEglContext(
+        prevDisplay: EGLDisplay,
+        prevDraw: EGLSurface,
+        prevRead: EGLSurface,
+        prevContext: EGLContext,
+    ) {
+        if (prevContext != EGL14.EGL_NO_CONTEXT && prevDisplay != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglMakeCurrent(prevDisplay, prevDraw, prevRead, prevContext)
+        } else if (display != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglMakeCurrent(
+                display,
+                EGL14.EGL_NO_SURFACE,
+                EGL14.EGL_NO_SURFACE,
+                EGL14.EGL_NO_CONTEXT,
+            )
         }
     }
 

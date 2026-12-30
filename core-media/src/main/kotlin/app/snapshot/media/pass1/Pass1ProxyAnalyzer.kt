@@ -18,7 +18,8 @@ import app.snapshot.model.VideoMetadata
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
-import kotlinx.coroutines.Dispatchers
+import java.util.concurrent.Executors
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -54,12 +55,16 @@ interface FrameMlEngine : AutoCloseable {
 class Pass1StridePolicy(
     thermalStrideMultiplier: Float = 1.0f,
 ) {
-    var thermalStrideMultiplier: Float = sanitizeMultiplier(thermalStrideMultiplier)
+    @Volatile
+    private var multiplier: Float = sanitizeMultiplier(thermalStrideMultiplier)
+
+    var thermalStrideMultiplier: Float
+        get() = multiplier
         set(value) {
-            field = sanitizeMultiplier(value)
+            multiplier = sanitizeMultiplier(value)
         }
 
-    val minStepUs: Long get() = (BASE_STEP_US * thermalStrideMultiplier).toLong()
+    val minStepUs: Long get() = (BASE_STEP_US * multiplier).toLong()
 
     private var lastProcessedPtsUs: PtsUs = Timebase.UNSET_PTS
 
@@ -101,7 +106,27 @@ class Pass1ProxyAnalyzer(
         cacheFile: File,
         config: PipelineConfig,
         onProgress: (processedPtsUs: PtsUs, durationUs: PtsUs) -> Unit,
-    ): VideoMetadata = withContext(Dispatchers.IO) {
+    ): VideoMetadata {
+        // Pin Pass 1 to a single dedicated OS thread: both EglProxySurface's EGLContext and
+        // LiteRT's GpuDelegate require init, per-frame execution, and close on the exact same thread.
+        val pass1Dispatcher = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "SnapshotPass1").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+        return try {
+            withContext(pass1Dispatcher) {
+                analyzePinned(sourceUri, cacheFile, config, onProgress)
+            }
+        } finally {
+            pass1Dispatcher.close()
+        }
+    }
+
+    private suspend fun analyzePinned(
+        sourceUri: String,
+        cacheFile: File,
+        config: PipelineConfig,
+        onProgress: (processedPtsUs: PtsUs, durationUs: PtsUs) -> Unit,
+    ): VideoMetadata {
         val metadata = VideoMetadataProber.probe(context, sourceUri)
         val targetFile = cacheFile.absoluteFile
         targetFile.parentFile?.mkdirs()
@@ -138,6 +163,9 @@ class Pass1ProxyAnalyzer(
 
             val codec = MediaCodec.createDecoderByType(mime)
             decoder = codec
+            if (!format.containsKey(MediaFormat.KEY_ROTATION) && metadata.rotationDegrees != 0) {
+                format.setInteger(MediaFormat.KEY_ROTATION, metadata.rotationDegrees)
+            }
             if (metadata.isHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 format.setInteger(
                     MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
@@ -177,7 +205,7 @@ class Pass1ProxyAnalyzer(
                 tmpFile.copyTo(targetFile, overwrite = true)
                 tmpFile.delete()
             }
-            metadata
+            return metadata
         } catch (t: Throwable) {
             try {
                 writer?.close()

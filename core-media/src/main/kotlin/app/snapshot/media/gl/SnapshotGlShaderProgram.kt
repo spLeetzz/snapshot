@@ -117,10 +117,12 @@ class SnapshotGlShaderProgram @Suppress("UNUSED_PARAMETER") constructor(
         } else {
             edlPlan.evaluateOutputInto(presentationTimeUs, sample)
         }
+        val coordW = if (edlPlan.sourceWidth > 0) edlPlan.sourceWidth else srcW
+        val coordH = if (edlPlan.sourceHeight > 0) edlPlan.sourceHeight else srcH
         ShaderUniformMath.computeInto(
             sample,
-            srcW,
-            srcH,
+            coordW,
+            coordH,
             outW,
             outH,
             edlPlan.fallbackBackground,
