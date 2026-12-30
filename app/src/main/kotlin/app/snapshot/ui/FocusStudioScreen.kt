@@ -223,7 +223,9 @@ fun FocusStudioScreen(
         }
     }
     val detections = detectionsProvider(currentPtsUs)
-    val aspect = if (videoWidth > 0 && videoHeight > 0) {
+    val aspect = if (previewActive && readyEdl != null) {
+        readyEdl.outputSpec.aspectRatio
+    } else if (videoWidth > 0 && videoHeight > 0) {
         videoWidth.toFloat() / videoHeight.toFloat()
     } else {
         9f / 16f
@@ -240,6 +242,7 @@ fun FocusStudioScreen(
     val latestDetections = rememberUpdatedState(detections)
     val latestStageSize = rememberUpdatedState(stageSize)
     val latestOnAddAnchor = rememberUpdatedState(onAddAnchor)
+    val latestPreviewActive = rememberUpdatedState(previewActive)
 
     Scaffold(
         topBar = {
@@ -294,6 +297,7 @@ fun FocusStudioScreen(
                         .onSizeChanged { stageSize = it }
                         .pointerInput(Unit) {
                             detectTapGestures { offset ->
+                                if (latestPreviewActive.value) return@detectTapGestures
                                 val size = latestStageSize.value
                                 val w = latestVideoWidth.value.toFloat()
                                 val h = latestVideoHeight.value.toFloat()
@@ -336,6 +340,7 @@ fun FocusStudioScreen(
                         .pointerInput(Unit) {
                             detectDragGestures(
                                 onDragStart = { start ->
+                                    if (latestPreviewActive.value) return@detectDragGestures
                                     dragStart = start
                                     dragEnd = start
                                 },
@@ -389,6 +394,7 @@ fun FocusStudioScreen(
                         modifier = Modifier.matchParentSize(),
                     )
                     Canvas(modifier = Modifier.matchParentSize()) {
+                        if (previewActive) return@Canvas
                         val w = latestVideoWidth.value.toFloat()
                         val h = latestVideoHeight.value.toFloat()
                         if (w <= 0f || h <= 0f) return@Canvas

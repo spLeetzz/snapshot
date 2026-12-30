@@ -224,7 +224,12 @@ class YoloDetector(
      * Runs detection on a letterboxed RGBA8888 proxy of size `inputSize x inputSize` (bytes
      * starting at offset 0) and returns detections in upright source pixel coordinates.
      */
-    fun detect(rgbaProxy: ByteBuffer, srcWidth: Int, srcHeight: Int): List<RawDetection> {
+    fun detect(
+        rgbaProxy: ByteBuffer,
+        srcWidth: Int,
+        srcHeight: Int,
+        confThresholdOverride: Float = confThreshold,
+    ): List<RawDetection> {
         check(!closed) { "YoloDetector is closed" }
         require(srcWidth > 0 && srcHeight > 0) {
             "Source dimensions must be positive: ${srcWidth}x$srcHeight"
@@ -256,7 +261,7 @@ class YoloDetector(
             padY = padY,
             srcWidth = srcWidth,
             srcHeight = srcHeight,
-            confThreshold = confThreshold,
+            confThreshold = confThresholdOverride.coerceIn(0f, 1f),
             iouThreshold = iouThreshold,
             classFilter = classFilter,
             scratch = scratch,

@@ -178,6 +178,17 @@ class OsNetEmbedder(
      * (4 bytes per pixel at offset 0, alpha ignored) directly into the pre-allocated model input
      * buffer without allocating or copying intermediate RGB buffers.
      */
+    /**
+     * Embeds one `128x256` RGBA8888 GPU-cropped buffer (4 bytes/pixel at offset 0) into an
+     * L2-normalized FP16 vector. Safe with single reusable FBO readback buffers (e.g.
+     * `EglProxySurface.renderReidCrop`) when upper/head/full crops are rendered sequentially.
+     */
+    fun embedSingleFromRgba128x256(rgba: ByteBuffer): ShortArray {
+        check(!closed) { "OsNetEmbedder is closed" }
+        requireRgba128x256Buffer(rgba, "rgba")
+        return embedOneFromRgba128x256(rgba)
+    }
+
     fun embedTripletFromRgba128x256(
         upperRgba: ByteBuffer,
         headRgba: ByteBuffer,

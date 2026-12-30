@@ -20,27 +20,28 @@
 ## Phase 1 — Parallel Capy Swarm Implementation & FFmpeg-Engineer Gatekeeper Audits
 | # | Branch / Worktree | Capy Thread | Pass-1 Code | FFmpeg-Engineer Audit | Fixes Applied | Merged to `main` |
 |---|---|---|---|---|---|---|
-| 1 | `feat/engine-fsm-solver` | `jam_01MB4EXWMDCWX79Q8EH91SFMYK` | [x] `0abbcdd` | [x] 6 fixes flagged | [x] `8e2a3dc` | [x] Merged |
-| 2 | `feat/engine-planner-edl` | `jam_01MB4EYEFHGW0TJC3T45KHX3A9` | [x] `5dcfcca` | [x] 4 fixes sent | [ ] In progress | [ ] |
-| 3 | `feat/ml-litert-pipeline` | `jam_01MB4EYHY7MKX9YZPZ9P9PNQDJ` | [x] Committed | [x] 4 fixes prepared/sent | [ ] In progress | [ ] |
-| 4 | `feat/media-gl-shaders` | `jam_01MB4EYNEKFTTZK5DPFM21NA3J` | [x] Committed | [x] 5 fixes sent | [ ] In progress | [ ] |
-| 5 | `feat/media-pass1-pass3` | `jam_01MB4EYRXNSVW62EB4CDWXWD03` | [x] `91a31e6` | [x] 6 fixes sent | [ ] In progress | [ ] |
-| 6 | `feat/worker-and-ui` | `jam_01MB4EYWGH6T1KR2H25XFG8P6M` | [x] `0009684` | [x] 5 fixes sent | [ ] In progress | [ ] |
+| 1 | `feat/engine-fsm-solver` | `jam_01MB4EXWMDCWX79Q8EH91SFMYK` | [x] `0abbcdd` | [x] 6 fixes | [x] `8e2a3dc` | [x] Merged |
+| 2 | `feat/engine-planner-edl` | `jam_01MB4EYEFHGW0TJC3T45KHX3A9` | [x] `5dcfcca` | [x] 4 fixes | [x] `80f041e` | [x] Merged |
+| 3 | `feat/ml-litert-pipeline` | `jam_01MB4EYHY7MKX9YZPZ9P9PNQDJ` | [x] `8875ab8` | [x] 4 fixes | [x] `3436714` | [x] Merged |
+| 4 | `feat/media-gl-shaders` | `jam_01MB4EYNEKFTTZK5DPFM21NA3J` | [x] `5039480` | [x] 5 fixes | [x] `bbf1f20` | [x] Merged |
+| 5 | `feat/media-pass1-pass3` | `jam_01MB4EYRXNSVW62EB4CDWXWD03` | [x] `91a31e6` | [x] 6 fixes | [x] `2d0da1f` | [x] Merged |
+| 6 | `feat/worker-and-ui` | `jam_01MB4EYWGH6T1KR2H25XFG8P6M` | [x] `0009684` | [x] 5 fixes | [x] `7e21321` | [x] Merged |
 
 ---
 
-## Phase 2 — FFmpeg-Engineer Audit Findings Log
-- [x] **Audit 1 (`engine-fsm-solver`):** Fixed `ACQUIRING` rollback test/FSM sync, VFR `graceHoldUs` overshoot, prune `states`/`keepMask` sync, `trackId < 0` + same-frame split guard, `>= 3` negative gallery filter, binary-search `nearestFrameIndex`, accurate `TARGET_LEFT_FRAME` ptsUs -> **MERGED**.
-- [ ] **Audit 2 (`engine-planner-edl`):** Fix non-strict accidental pillarboxing (`rateLimitWidthBidirectional`), VFR cut-tail overshoot + `mvhd` short-duration clamp, `cx` clamp on 0 intruders + wall-bias centering.
-- [ ] **Audit 3 (`ml-litert-pipeline`):** Fix inverted heapsort polarity in `OnlineAssocTracker.sortByConfidenceDesc`, per-class track matching (`classId`), EMA velocity smoothing + coast damping, zero-alloc `embedTripletFromRgba128x256`.
-- [ ] **Audit 4 (`media-gl-shaders`):** Fix `INVERSE_REDACT` blur sampling UV (`srcUV` not `uv`), inward horizontal edge feather (no 5px border smear), isotropic `vec2` redaction feather, destination-texel 1/8 Dual-Kawase downsample, exact `PcmSpliceEngine`-parity splice boundaries + short-segment fade clamping.
-- [ ] **Audit 5 (`media-pass1-pass3`):** Fix non-existent `KEY_FRAME_RATE_FLOAT` (CI compile blocker), `glReadPixels` while FBO bound (not after unbinding to 0!), `Composition`-level `Effects` (not per-item!), drop `setAudioMimeType` on audio direct-copy + wire `targetBitrateBps`, dedicated `HandlerThread` for `SurfaceTexture`, process `size > 0` frames with `EOS`, API 31+ HDR->SDR Pass 1 decode.
-- [ ] **Audit 6 (`worker-and-ui`):** Wire live ExoPlayer `GlEffect` preview seam (`previewEffectFactory` + Source/Preview toggle), wire `ThermalPacer` callback to Pass 1, smallest-area tap hit-test, live tracked crop overlay (instead of stale anchors), Android 14+ `READ_MEDIA_VISUAL_USER_SELECTED`.
+## Phase 2 — FFmpeg-Engineer Audit Findings Log (30/30 Fixed)
+- [x] **Audit 1 (`engine-fsm-solver`):** Consistent `ACQUIRING` rollback, VFR `graceHoldUs` overshoot check, prune `states`/`keepMask` sync, `trackId < 0` + same-frame split guard, `>= 3` negative gallery filter, binary-search `nearestFrameIndex`, accurate `TARGET_LEFT_FRAME` ptsUs.
+- [x] **Audit 2 (`engine-planner-edl`):** Non-strict aspect ratio invariant (no accidental pillarboxing), VFR cut-tail cap + short `mvhd` duration floor, `cx` clamp on 0 intruders + flank wall-bias centering.
+- [x] **Audit 3 (`ml-litert-pipeline`):** Fixed inverted heapsort polarity in `OnlineAssocTracker.sortByConfidenceDesc`, per-class track matching (`classId`), EMA velocity smoothing + unmatched coast damping, zero-alloc `embedTripletFromRgba128x256` & `embedSingleFromRgba128x256`.
+- [x] **Audit 4 (`media-gl-shaders`):** Fixed `INVERSE_REDACT` blur sampling UV (`srcUV`), inward 10 px horizontal edge feather, isotropic `vec2` redaction feather, destination-texel 1/8 Dual-Kawase downsample, exact `PcmSpliceEngine`-parity splice boundaries + short-segment fade clamping.
+- [x] **Audit 5 (`media-pass1-pass3`):** Safe `KEY_FRAME_RATE` reader, `glReadPixels` while FBO bound, `Composition`-level `Effects`, omit `setAudioMimeType` on audio direct-copy + wire `VideoEncoderSettings` bitrate/GOP, dedicated `HandlerThread` for `SurfaceTexture`, process `size > 0` frames with `EOS`, API 31+ HDR->SDR Pass 1 decode.
+- [x] **Audit 6 (`worker-and-ui`):** Wired live ExoPlayer `GlEffect` preview seam (`previewEffectFactory` + Source/Preview toggle + 9:16 stage aspect & overlay gating), `ThermalPacer` stride callback, smallest-area tap hit-test, live tracked crop overlay, Android 14+ `READ_MEDIA_VISUAL_USER_SELECTED`.
 
 ---
 
 ## Phase 3 — Integration Wiring, GitHub Push & CI Green
-- [ ] Verify diffs of Agents 2–6 fix commits and merge all 5 remaining branches into `main`
-- [ ] Wire concrete DI graph in `SnapshotApplication.onCreate()` (`Pass1ProxyAnalyzer` + `LiteRtFrameMlEngine` + `EdlCompiler(TrackletSolver, PresenceStateMachine)` + `Pass3RenderPipeline(SnapshotGlEffect, SpliceFadeAudioProcessor)` + `previewEffectFactory`)
-- [ ] Final full-repo static & API-signature audit (Media3 1.5.1, LiteRT 1.0.1, Compose BOM 2024.12.01, zero dead code)
-- [ ] Push `main` to `spLeetzz/snapshot` on GitHub and iterate until GitHub Actions CI (`test`, `testDebugUnitTest`, `assembleDebug`) is 100% green with debug APK artifact
+- [x] Merge all 6 audited branches into `main`
+- [x] Wire concrete DI graph (`LiteRtFrameMlEngine` + `SnapshotApplication.onCreate()` -> Pass 1/2/3 + live `SnapshotGlEffect` preview + `ThermalPacer` stride control)
+- [x] Pre-push static audit (`R.string.*` parity, `@OptIn(UnstableApi::class)`, `unitTests.isReturnDefaultValues = true`)
+- [ ] Push `main` to `spLeetzz/snapshot` on GitHub and verify GitHub Actions CI (`test`, `testDebugUnitTest`, `assembleDebug`) passes 100% green
+- [ ] Fix any CI compile/test issues until debug APK artifact builds cleanly

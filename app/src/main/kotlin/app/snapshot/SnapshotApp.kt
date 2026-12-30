@@ -23,15 +23,53 @@ import app.snapshot.ui.GalleryPickerScreen
 import app.snapshot.ui.QueueSheet
 import app.snapshot.ui.SnapshotViewModel
 import app.snapshot.ui.theme.SnapshotTheme
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import app.snapshot.engine.EdlCompiler
+import app.snapshot.engine.PresenceStateMachine
+import app.snapshot.engine.TrackletSolver
+import app.snapshot.engine.TrajectoryPlanner
+import app.snapshot.media.audio.SpliceFadeAudioProcessor
+import app.snapshot.media.gl.SnapshotGlEffect
+import app.snapshot.media.pass1.LiteRtFrameMlEngine
+import app.snapshot.media.pass1.Pass1ProxyAnalyzer
+import app.snapshot.media.pass1.Pass1StridePolicy
+import app.snapshot.media.pass3.Pass3RenderPipeline
+import app.snapshot.worker.PipelineBundle
+import app.snapshot.worker.PipelineRegistry
 import app.snapshot.worker.SnapshotPipelineWorker
 import kotlinx.coroutines.launch
 
 class SnapshotApplication : Application() {
+    @OptIn(UnstableApi::class)
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
-        // Integration seam: assign PipelineRegistry.factory here once the concrete
-        // Pass 1/2/3 implementations from :core-ml, :core-engine, and :core-media are merged.
+        PipelineRegistry.factory = { ctx ->
+            val appCtx = ctx.applicationContext
+            val stridePolicy = Pass1StridePolicy()
+            PipelineBundle(
+                proxyAnalyzer = Pass1ProxyAnalyzer(
+                    context = appCtx,
+                    mlEngineFactory = { LiteRtFrameMlEngine(appCtx) },
+                    stridePolicy = stridePolicy,
+                ),
+                edlPlanner = EdlCompiler(
+                    solver = TrackletSolver(),
+                    presence = PresenceStateMachine(),
+                    planner = TrajectoryPlanner(),
+                ),
+                renderPipeline = Pass3RenderPipeline(
+                    context = appCtx,
+                    videoEffectFactory = { edl -> SnapshotGlEffect(edl, useSourcePts = false) },
+                    audioProcessorFactory = { segments -> SpliceFadeAudioProcessor(segments) },
+                ),
+                previewEffectFactory = { edl -> SnapshotGlEffect(edl, useSourcePts = true) },
+                onThermalPacingChanged = { pacing ->
+                    stridePolicy.thermalStrideMultiplier = pacing.strideMultiplier
+                },
+            )
+        }
     }
 
     private fun ensureNotificationChannel() {
