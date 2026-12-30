@@ -78,6 +78,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
+import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
@@ -110,7 +111,6 @@ data class TimelineSpan(
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
-@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 fun FocusStudioScreen(
     state: StudioUiState,
@@ -216,7 +216,7 @@ fun FocusStudioScreen(
         } else {
             null
         }
-        exoPlayer.setVideoEffects(if (effect != null) listOf(effect) else emptyList())
+        applyVideoEffects(exoPlayer, if (effect != null) listOf(effect) else emptyList())
         if (exoPlayer.playbackState != Player.STATE_IDLE) {
             exoPlayer.prepare()
             exoPlayer.seekTo(position)
@@ -341,13 +341,16 @@ fun FocusStudioScreen(
                         .pointerInput(Unit) {
                             detectDragGestures(
                                 onDragStart = { start ->
-                                    if (latestPreviewActive.value) return@detectDragGestures
-                                    dragStart = start
-                                    dragEnd = start
+                                    if (!latestPreviewActive.value) {
+                                        dragStart = start
+                                        dragEnd = start
+                                    }
                                 },
                                 onDrag = { change, _ ->
-                                    change.consume()
-                                    dragEnd = change.position
+                                    if (!latestPreviewActive.value && dragStart != null) {
+                                        change.consume()
+                                        dragEnd = change.position
+                                    }
                                 },
                                 onDragEnd = {
                                     val start = dragStart
@@ -1142,6 +1145,11 @@ private fun addSpan(spans: MutableList<TimelineSpan>, startUs: Long, endUs: Long
     } else {
         spans.add(TimelineSpan(startUs, endUs, absent))
     }
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+private fun applyVideoEffects(player: ExoPlayer, effects: List<Effect>) {
+    player.setVideoEffects(effects)
 }
 
 private fun formatPtsUs(ptsUs: Long): String {

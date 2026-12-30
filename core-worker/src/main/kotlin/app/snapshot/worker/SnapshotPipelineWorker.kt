@@ -27,6 +27,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -35,6 +36,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
+import kotlin.coroutines.coroutineContext
 
 /**
  * Wiring seam between `:core-worker` and the concrete Pass 1/2/3 implementations that live in
@@ -196,7 +198,9 @@ class SnapshotPipelineWorker(
             updateForeground(updated)
         }
 
-        val pumpJob = reporter.startPump(this, updateForeground)
+        val pumpSupervisor = SupervisorJob(coroutineContext[Job])
+        val pumpScope = CoroutineScope(coroutineContext + pumpSupervisor)
+        val pumpJob = reporter.startPump(pumpScope, updateForeground)
         try {
             val initialRecord = runCatching {
                 store.update(jobId) { record ->
@@ -284,7 +288,7 @@ class SnapshotPipelineWorker(
                 withContext(Dispatchers.IO) { if (tempFile.exists()) tempFile.delete() }
             }
 
-            pumpJob.cancel()
+            pumpJob.cancel(); pumpSupervisor.cancel()
             withContext(NonCancellable) { pumpJob.join() }
             val finalRecord = runCatching {
                 store.update(jobId) { record ->
@@ -310,21 +314,21 @@ class SnapshotPipelineWorker(
             return Result.success()
         } catch (_: JobCancelledException) {
             withContext(NonCancellable) {
-                pumpJob.cancel()
+                pumpJob.cancel(); pumpSupervisor.cancel()
                 pumpJob.join()
                 cleanupCancelled(store, jobId, tempFile)
             }
             return Result.success()
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
-                pumpJob.cancel()
+                pumpJob.cancel(); pumpSupervisor.cancel()
                 pumpJob.join()
                 cleanupCancelled(store, jobId, tempFile)
             }
             throw e
         } catch (e: Throwable) {
             withContext(NonCancellable) {
-                pumpJob.cancel()
+                pumpJob.cancel(); pumpSupervisor.cancel()
                 pumpJob.join()
                 deleteTempFile(tempFile)
                 failJob(store, jobId, e.message ?: "Export failed")
