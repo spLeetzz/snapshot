@@ -58,14 +58,18 @@ class TrackletSolver : TargetTrackSolver {
                 if (filterByClass && detection.classId !in anchorClassIds) continue
                 val trackId = detection.trackId
                 val existing = if (trackId < 0) null else activeByTrackId[trackId]
+                val sameFrameDuplicate = existing != null &&
+                    existing.entries.isNotEmpty() &&
+                    existing.entries.last().frameIndex == frameIndex
                 val startNew = trackId < 0 ||
                     existing == null ||
                     existing.entries.isEmpty() ||
+                    sameFrameDuplicate ||
                     shouldSplit(existing.entries.last(), detection, frameIndex, frame.ptsUs)
                 val tracklet = if (startNew) {
                     val created = Tracklet()
                     allTracklets.add(created)
-                    if (trackId >= 0) activeByTrackId[trackId] = created
+                    if (trackId >= 0 && !sameFrameDuplicate) activeByTrackId[trackId] = created
                     created
                 } else {
                     existing!!

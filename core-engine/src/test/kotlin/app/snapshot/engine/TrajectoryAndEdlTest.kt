@@ -997,7 +997,7 @@ class TrajectoryAndEdlTest {
         assertEquals(168_000L, spans[1].inEndFrame)
         assertEquals(48_000L, spans[1].outStartFrame)
         assertEquals(72_000L, spans[1].frameCount)
-        assertEquals(168_000L, spans[1].outEndFrame)
+        assertEquals(120_000L, spans[1].outEndFrame)
         assertEquals(120_000L, PcmSpliceEngine.totalOutputFrames(spans))
         assertEquals(2_500_000L, PcmSpliceEngine.outputDurationUs(spans, 48_000))
         assertEquals(
