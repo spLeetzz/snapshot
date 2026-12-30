@@ -109,7 +109,8 @@ data class TimelineSpan(
     val absent: Boolean,
 )
 
-@OptIn(ExperimentalMaterial3Api::class, UnstableApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
+@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 fun FocusStudioScreen(
     state: StudioUiState,

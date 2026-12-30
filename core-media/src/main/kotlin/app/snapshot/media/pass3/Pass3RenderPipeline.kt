@@ -88,6 +88,7 @@ class Pass3RenderPipeline(
         val transformerBuilder = Transformer.Builder(context)
             .setVideoMimeType(videoMimeTypeFor(edl))
             .setLooper(mainHandler.looper)
+            .experimentalSetMaxFramesInEncoder(MAX_FRAMES_IN_ENCODER)
         val audioMimeType = audioMimeTypeFor(edl)
         if (audioMimeType != null) {
             transformerBuilder.setAudioMimeType(audioMimeType)
@@ -208,6 +209,7 @@ class Pass3RenderPipeline(
 
     companion object {
         private const val PROGRESS_POLL_INTERVAL_MS = 200L
+        private const val MAX_FRAMES_IN_ENCODER = 3
 
         fun buildClippingRanges(edl: EdlPlan): List<ClippingRange> =
             edl.segments.map { segment ->

@@ -1,5 +1,3 @@
-@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-
 package app.snapshot.media
 
 import androidx.media3.common.C
@@ -22,6 +20,7 @@ import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class GlMathAndAudioProcessorTest {
 
     @Test

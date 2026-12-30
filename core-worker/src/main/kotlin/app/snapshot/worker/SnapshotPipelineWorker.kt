@@ -1,5 +1,3 @@
-@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-
 package app.snapshot.worker
 
 import android.app.Notification
@@ -43,6 +41,7 @@ import java.security.MessageDigest
  * `:core-ml`, `:core-engine`, and `:core-media`. `:app` assigns [PipelineRegistry.factory] once
  * at startup so this module compiles and tests completely independently.
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PipelineBundle(
     val proxyAnalyzer: ProxyAnalyzer,
     val edlPlanner: EdlPlanner,
