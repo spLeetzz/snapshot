@@ -73,10 +73,15 @@ class PresenceStateMachine : PresenceEvaluator {
 
                 PresenceState.ACQUIRING -> {
                     if (box == null) {
+                        val start = if (acquireStartIdx >= 0) acquireStartIdx else i
+                        for (j in start..i) {
+                            states[j] = PresenceState.ABSENT
+                            keepMask[j] = false
+                            heldBoxes[j] = null
+                        }
                         state = PresenceState.ABSENT
                         acquireStartIdx = -1
                         acquireStartPtsUs = 0L
-                        states[i] = PresenceState.ABSENT
                     } else if (pts - acquireStartPtsUs >= config.acquireHoldUs) {
                         state = PresenceState.LOCKED
                         val start = if (acquireStartIdx >= 0) acquireStartIdx else i
@@ -101,7 +106,7 @@ class PresenceStateMachine : PresenceEvaluator {
                         states[i] = PresenceState.LOCKED
                         keepMask[i] = true
                         heldBoxes[i] = box
-                    } else if (config.graceHoldUs <= 0L) {
+                    } else if (config.graceHoldUs <= 0L || (pts - lastSeenPtsUs) > config.graceHoldUs) {
                         state = PresenceState.ABSENT
                         lastBox = null
                         states[i] = PresenceState.ABSENT
@@ -193,6 +198,7 @@ class PresenceStateMachine : PresenceEvaluator {
         val frameDurationUs = medianPositiveDeltaUs(ptsUs)
         val originalKeep = keepMask.copyOf()
         val originalHeld = heldBoxes.copyOf()
+        val originalStates = states.copyOf()
 
         val segStarts = ArrayList<Int>()
         val segEnds = ArrayList<Int>()
@@ -226,6 +232,7 @@ class PresenceStateMachine : PresenceEvaluator {
             }
             if (durationUs < minSegmentDurationUs) {
                 for (j in start..end) {
+                    states[j] = PresenceState.ABSENT
                     keepMask[j] = false
                     heldBoxes[j] = null
                 }
@@ -241,7 +248,7 @@ class PresenceStateMachine : PresenceEvaluator {
         }
         if (remainingKept == 0 && longestSegIdx >= 0) {
             var hadLockedFrame = false
-            for (s in states) {
+            for (s in originalStates) {
                 if (s == PresenceState.LOCKED) {
                     hadLockedFrame = true
                     break
@@ -253,6 +260,7 @@ class PresenceStateMachine : PresenceEvaluator {
                 for (j in start..end) {
                     keepMask[j] = originalKeep[j]
                     heldBoxes[j] = originalHeld[j]
+                    states[j] = originalStates[j]
                 }
             }
         }

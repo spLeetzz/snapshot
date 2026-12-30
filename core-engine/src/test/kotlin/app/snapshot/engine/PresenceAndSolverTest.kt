@@ -75,6 +75,34 @@ class PresenceAndSolverTest {
     }
 
     @Test
+    fun vfrGraceHoldOvershootGoesDirectlyAbsentEvenIfTargetReturns() {
+        val ptsUs = longArrayOf(0L, 150_000L, 300_000L)
+        val b0 = presenceBox(0)
+        val b2 = presenceBox(2)
+        val config = PipelineConfig(
+            acquireHoldUs = 0L,
+            graceHoldUs = 100_000L,
+            minSegmentDurationUs = 0L,
+        )
+
+        val timeline = PresenceStateMachine().evaluate(
+            solvedTrack(ptsUs, listOf(b0, null, b2)),
+            config,
+        )
+
+        assertEquals(
+            listOf(
+                PresenceState.LOCKED,
+                PresenceState.ABSENT,
+                PresenceState.LOCKED,
+            ),
+            timeline.states,
+        )
+        assertArrayEquals(booleanArrayOf(true, false, true), timeline.keepMask)
+        assertEquals(listOf<BoxPx?>(b0, null, b2), timeline.heldBoxes)
+    }
+
+    @Test
     fun acquireHoldRetroactivelyKeepsSpanAndResetsOnDrop() {
         val config = PipelineConfig(
             acquireHoldUs = 90_000L,
@@ -111,10 +139,10 @@ class PresenceAndSolverTest {
         )
         assertEquals(
             listOf(
-                PresenceState.ACQUIRING,
                 PresenceState.ABSENT,
-                PresenceState.ACQUIRING,
-                PresenceState.ACQUIRING,
+                PresenceState.ABSENT,
+                PresenceState.ABSENT,
+                PresenceState.ABSENT,
             ),
             timelineB.states,
         )
@@ -161,6 +189,14 @@ class PresenceAndSolverTest {
             solvedTrack(acquirePts, listOf(presenceBox(0), presenceBox(1), null)),
             acquireConfig,
         )
+        assertEquals(
+            listOf(
+                PresenceState.ABSENT,
+                PresenceState.ABSENT,
+                PresenceState.ABSENT,
+            ),
+            acquireTimeline.states,
+        )
         assertArrayEquals(
             booleanArrayOf(false, false, false),
             acquireTimeline.keepMask,
@@ -203,6 +239,8 @@ class PresenceAndSolverTest {
         )
         assertEquals(presenceBox(0), timeline.heldBoxes[0])
         assertNull(timeline.heldBoxes[4])
+        for (i in 0..2) assertEquals(PresenceState.LOCKED, timeline.states[i])
+        for (i in 3..13) assertEquals(PresenceState.ABSENT, timeline.states[i])
     }
 
     @Test
@@ -236,6 +274,8 @@ class PresenceAndSolverTest {
         assertNull(timeline.heldBoxes[0])
         assertEquals(presenceBox(5), timeline.heldBoxes[5])
         assertEquals(presenceBox(8), timeline.heldBoxes[8])
+        for (i in 0..4) assertEquals(PresenceState.ABSENT, timeline.states[i])
+        for (i in 5..8) assertEquals(PresenceState.LOCKED, timeline.states[i])
     }
 
     // ---------------------------------------------------------------------
@@ -530,10 +570,126 @@ class PresenceAndSolverTest {
         }
         assertEquals(2, result.anomalies.size)
         assertEquals(AnomalyKind.TARGET_LEFT_FRAME, result.anomalies[0].kind)
-        assertEquals(200_000L, result.anomalies[0].ptsUs)
+        assertEquals(300_000L, result.anomalies[0].ptsUs)
         assertEquals(AnomalyKind.TARGET_LEFT_FRAME, result.anomalies[1].kind)
-        assertEquals(1_200_000L, result.anomalies[1].ptsUs)
+        assertEquals(1_300_000L, result.anomalies[1].ptsUs)
         assertTrue(result.anomalies[0].ptsUs < result.anomalies[1].ptsUs)
+    }
+
+    @Test
+    fun negativeTrackIdDetectionsAreStandaloneTracklets() {
+        val frames = (0..5).map { index ->
+            frame(
+                index * 50_000L,
+                detection(trackId = -1, classId = 0, box = boxA()),
+            )
+        }
+        val result = TrackletSolver().solve(
+            cache(frames),
+            listOf(TargetAnchor(0L, boxA(), classId = null)),
+            PipelineConfig(),
+        )
+
+        assertEquals(boxA(), result.boxes[0])
+        for (i in 1..5) assertNull(result.boxes[i])
+        assertTrue(result.anomalies.isEmpty())
+    }
+
+    @Test
+    fun sameFrameDuplicateTrackIdSplitsWithoutOverwritingEntries() {
+        val embeddingA = triplet(basis(0))
+        val embeddingB = triplet(basis(1))
+        val frames = (0..3).map { index ->
+            frame(
+                index * FRAME_US,
+                detection(
+                    trackId = 1,
+                    classId = 0,
+                    box = boxA(),
+                    confidence = 0.9f,
+                    embedding = embeddingA,
+                ),
+                detection(
+                    trackId = 1,
+                    classId = 0,
+                    box = boxA(),
+                    confidence = 0.5f,
+                    embedding = embeddingB,
+                ),
+            )
+        }
+        val result = TrackletSolver().solve(
+            cache(frames),
+            listOf(TargetAnchor(0L, boxA(), classId = null)),
+            PipelineConfig(),
+        )
+
+        for (i in frames.indices) {
+            assertEquals(boxA(), result.boxes[i])
+            assertEquals(0.9f, result.confidences[i], 0.0001f)
+        }
+        assertTrue(result.anomalies.isEmpty())
+    }
+
+    @Test
+    fun shortFlickerDoesNotPoisonNegativeGalleries() {
+        val embeddingA = triplet(basis(0))
+        val frames = (0..20).map { index ->
+            val detections = ArrayList<Detection>()
+            if (index in 0..5) {
+                detections.add(
+                    detection(trackId = 1, classId = 0, box = boxA(), embedding = embeddingA),
+                )
+            }
+            if (index in 0..1) {
+                detections.add(
+                    detection(trackId = 2, classId = 0, box = boxB(), embedding = embeddingA),
+                )
+            }
+            if (index in 10..15) {
+                detections.add(
+                    detection(trackId = 3, classId = 0, box = boxA(), embedding = embeddingA),
+                )
+            }
+            frame(index * FRAME_US, *detections.toTypedArray())
+        }
+        val result = TrackletSolver().solve(
+            cache(frames),
+            listOf(TargetAnchor(0L, boxA(), classId = null)),
+            PipelineConfig(),
+        )
+
+        for (i in 0..5) assertEquals(boxA(), result.boxes[i])
+        for (i in 6..9) assertNull(result.boxes[i])
+        for (i in 10..15) assertEquals(boxA(), result.boxes[i])
+        for (i in 16..20) assertNull(result.boxes[i])
+        assertTrue(result.anomalies.isEmpty())
+    }
+
+    @Test
+    fun anchorSnapsToNearestFrameByPtsUs() {
+        val frames = (0..2).map { index ->
+            frame(
+                index * 100_000L,
+                detection(
+                    trackId = 1,
+                    classId = 0,
+                    box = boxA(),
+                    embedding = triplet(basis(0)),
+                ),
+            )
+        }
+        val result = TrackletSolver().solve(
+            cache(frames),
+            listOf(TargetAnchor(140_000L, boxB(), classId = null)),
+            PipelineConfig(),
+        )
+
+        assertNull(result.boxes[0])
+        assertEquals(boxB(), result.boxes[1])
+        assertNull(result.boxes[2])
+        assertEquals(1f, result.confidences[1], 0.0001f)
+        assertTrue(result.anomalies.isEmpty())
     }
 
     // ---------------------------------------------------------------------

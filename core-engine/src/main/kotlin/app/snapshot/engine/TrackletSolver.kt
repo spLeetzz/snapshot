@@ -56,14 +56,16 @@ class TrackletSolver : TargetTrackSolver {
             val frame = frames[frameIndex]
             for (detection in frame.detections) {
                 if (filterByClass && detection.classId !in anchorClassIds) continue
-                val existing = activeByTrackId[detection.trackId]
-                val startNew = existing == null ||
+                val trackId = detection.trackId
+                val existing = if (trackId < 0) null else activeByTrackId[trackId]
+                val startNew = trackId < 0 ||
+                    existing == null ||
                     existing.entries.isEmpty() ||
-                    shouldSplit(existing.entries.last(), detection, frame.ptsUs)
+                    shouldSplit(existing.entries.last(), detection, frameIndex, frame.ptsUs)
                 val tracklet = if (startNew) {
                     val created = Tracklet()
                     allTracklets.add(created)
-                    activeByTrackId[detection.trackId] = created
+                    if (trackId >= 0) activeByTrackId[trackId] = created
                     created
                 } else {
                     existing!!
@@ -226,16 +228,18 @@ class TrackletSolver : TargetTrackSolver {
                 nextPresent++
             }
             if (nextPresent > runEnd + 1) {
+                val firstAbsentIndex = runEnd + 1
+                val firstAbsentPtsUs = frames[firstAbsentIndex].ptsUs
                 val absentEndPtsUs = if (nextPresent < frameCount) {
                     frames[nextPresent].ptsUs
                 } else {
                     frames.last().ptsUs + frameDurationUs
                 }
-                val absentDurationUs = absentEndPtsUs - frames[runEnd].ptsUs
+                val absentDurationUs = absentEndPtsUs - firstAbsentPtsUs
                 if (absentDurationUs >= LEFT_FRAME_MIN_ABSENCE_US) {
                     rawAnomalies.add(
                         ConfidenceAnomaly(
-                            ptsUs = frames[runEnd].ptsUs,
+                            ptsUs = firstAbsentPtsUs,
                             kind = AnomalyKind.TARGET_LEFT_FRAME,
                             label = "Target left frame",
                             confidence = outConfidences[runEnd].coerceIn(0f, 1f),
@@ -278,7 +282,13 @@ class TrackletSolver : TargetTrackSolver {
         )
     }
 
-    private fun shouldSplit(previous: TrackletEntry, detection: Detection, ptsUs: Long): Boolean {
+    private fun shouldSplit(
+        previous: TrackletEntry,
+        detection: Detection,
+        frameIndex: Int,
+        ptsUs: Long,
+    ): Boolean {
+        if (previous.frameIndex == frameIndex) return true
         if (ptsUs - previous.ptsUs > SPLIT_GAP_US) return true
         if (BoxPx.iou(previous.box, detection.box) < SPLIT_MIN_IOU &&
             BoxPx.containment(previous.box, detection.box) < SPLIT_MIN_CONTAINMENT
@@ -289,17 +299,22 @@ class TrackletSolver : TargetTrackSolver {
     }
 
     private fun nearestFrameIndex(frames: List<FrameDetections>, ptsUs: Long): Int {
-        var bestIndex = 0
-        var bestDiff = Long.MAX_VALUE
-        for (i in frames.indices) {
-            val framePts = frames[i].ptsUs
-            val diff = if (framePts >= ptsUs) framePts - ptsUs else ptsUs - framePts
-            if (diff < bestDiff) {
-                bestDiff = diff
-                bestIndex = i
+        var lo = 0
+        var hi = frames.size - 1
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (frames[mid].ptsUs < ptsUs) {
+                lo = mid + 1
+            } else {
+                hi = mid
             }
         }
-        return bestIndex
+        if (lo == 0) return 0
+        val left = frames[lo - 1]
+        val right = frames[lo]
+        val leftDiff = if (left.ptsUs >= ptsUs) left.ptsUs - ptsUs else ptsUs - left.ptsUs
+        val rightDiff = if (right.ptsUs >= ptsUs) right.ptsUs - ptsUs else ptsUs - right.ptsUs
+        return if (leftDiff <= rightDiff) lo - 1 else lo
     }
 
     private fun writeTracklet(
@@ -361,6 +376,7 @@ class TrackletSolver : TargetTrackSolver {
     private fun buildNegativeGalleries(banned: List<Tracklet>): List<List<EmbeddingTriplet>> {
         val galleries = ArrayList<List<EmbeddingTriplet>>()
         for (tracklet in banned) {
+            if (tracklet.entries.size < MIN_NEGATIVE_GALLERY_ENTRIES) continue
             if (tracklet.embeddings.isEmpty()) continue
             val gallery = sampleEvenly(tracklet.embeddings, GALLERY_PER_TRACKLET)
             if (gallery.isNotEmpty()) galleries.add(gallery)
@@ -587,6 +603,7 @@ class TrackletSolver : TargetTrackSolver {
 
         const val GALLERY_MAX: Int = 28
         const val GALLERY_PER_TRACKLET: Int = 12
+        const val MIN_NEGATIVE_GALLERY_ENTRIES: Int = 3
 
         const val UPPER_WEIGHT: Float = 0.55f
         const val HEAD_WEIGHT: Float = 0.30f
