@@ -153,6 +153,27 @@ class TrajectoryAndEdlTest {
         assertEquals(base.cx, solo.cx, 1e-2f)
         assertEquals(base.cy, solo.cy, 1e-2f)
         assertEquals(base.ch, solo.ch, 1e-2f)
+
+        val weirdBase = base.copy(cx = 5f, cw = 200f)
+        val clampedSolo = planner.strictSoloCrop(target, emptyList(), srcW, srcH, targetAr, cfg, weirdBase)
+        assertEquals(base.cw, clampedSolo.cw, 1e-2f)
+        assertEquals(base.cw * 0.5f, clampedSolo.cx, 1e-2f)
+    }
+
+    @Test
+    fun `strict solo biases toward wall midpoint when both walls are tighter than crop width`() {
+        val planner = TrajectoryPlanner()
+        val cfg = config(strictSolo = true)
+        val target = BoxPx(360f, 400f, 560f, 1000f)
+        val base = planner.bodyToCrop(target, srcW, srcH, targetAr, cfg.bodyMargin, cfg.reelsSafeZoneShiftY, 100f)
+        val others = listOf(
+            det(BoxPx(180f, 500f, 330f, 900f)),
+            det(BoxPx(690f, 500f, 840f, 900f)),
+        )
+        val crop = planner.strictSoloCrop(target, others, srcW, srcH, targetAr, cfg, base)
+        assertEquals(367.5f, crop.cw, 1e-2f)
+        assertEquals(503.75f, crop.cx, 1e-2f)
+        assertCropCoversBox(crop, target)
     }
 
     @Test
@@ -376,6 +397,35 @@ class TrajectoryAndEdlTest {
     }
 
     @Test
+    fun `strict solo disabled keeps exact target aspect ratio during rapid zoom-out`() {
+        val planner = TrajectoryPlanner()
+        val cfg = config(strictSolo = false, smoothSigmaUs = 160_000L, maxWidthRatePerSec = 0.24f)
+        val heights = floatArrayOf(1400f, 1200f, 900f, 600f, 300f, 250f, 300f, 600f, 900f, 1200f, 1400f)
+        val pts = LongArray(heights.size) { it * 33_333L }
+        val boxes = List(heights.size) { i ->
+            val h = heights[i]
+            val w = h * 0.5f
+            BoxPx(540f - w * 0.5f, 900f - h * 0.5f, 540f + w * 0.5f, 900f + h * 0.5f)
+        }
+        val planned = planner.planSegment(
+            ptsUs = pts,
+            boxes = boxes,
+            detectionsPerFrame = List(pts.size) { emptyList() },
+            srcW = srcW,
+            srcH = srcH,
+            targetAr = targetAr,
+            config = cfg,
+        )
+        for (i in pts.indices) {
+            val crop = planned[i]!!.crop
+            assertCropInBounds(crop, srcW, srcH)
+            assertEquals(targetAr, crop.cw / crop.ch, 1e-3f, "aspect ratio must stay 9:16 at frame $i")
+            assertEquals(minOf(srcW.toFloat(), crop.ch * targetAr), crop.cw, 1e-2f, "cw derived from ch at $i")
+            assertCropCoversBox(crop, boxes[i])
+        }
+    }
+
+    @Test
     fun `edge clipped height floor prevents zoom in when target walks off frame edge`() {
         val planner = TrajectoryPlanner()
         val cfg = config(strictSolo = false, smoothSigmaUs = 0L)
@@ -542,7 +592,7 @@ class TrajectoryAndEdlTest {
     }
 
     @Test
-    fun `trim av extends final segment by median delta and caps at source duration`() {
+    fun `trim av extends final segment by median delta and handles short mvhd duration`() {
         val count = 30
         val step = 33_333L
         val duration = 980_000L
@@ -553,9 +603,11 @@ class TrajectoryAndEdlTest {
             .plan(cache, emptyList(), config(absentPolicy = AbsentPolicy.TRIM_AV))
         val segment = plan.segments.single()
         val pts = LongArray(count) { it * step }
+        val expectedTail = pts[29] + step
         assertEquals(pts[20], segment.inPtsUs)
-        assertEquals(duration, segment.outPtsUs)
-        assertEquals(duration - pts[20], plan.outputDurationUs)
+        assertEquals(expectedTail, segment.outPtsUs)
+        assertEquals(expectedTail - pts[20], plan.outputDurationUs)
+        assertEquals(expectedTail, plan.sourceDurationUs)
         assertEquals(10, plan.keyframes.size)
         assertEquals(0L, plan.keyframes.first().outputPtsUs)
         assertEquals(pts[29] - pts[20], plan.keyframes.last().outputPtsUs)
@@ -567,6 +619,52 @@ class TrajectoryAndEdlTest {
             .plan(uncappedCache, emptyList(), config(absentPolicy = AbsentPolicy.TRIM_AV))
         val uncappedSeg = uncappedPlan.segments.single()
         assertEquals(pts[29] + step, uncappedSeg.outPtsUs)
+    }
+
+    @Test
+    fun `trim av caps vfr cut tail and does not drop frames when mvhd duration is short`() {
+        val pts = longArrayOf(0L, 33_333L, 66_666L, 100_000L, 500_000L, 533_333L, 566_666L)
+        val duration = 600_000L
+        val frames = List(pts.size) { i ->
+            FrameDetections(pts[i], listOf(det(BoxPx(390f, 400f, 690f, 1000f))))
+        }
+        val cache = TrackCache(metadata(duration), embeddingDim = 4, frames = frames)
+        val boxes = List(pts.size) { BoxPx(390f, 400f, 690f, 1000f) }
+        val keep = booleanArrayOf(true, true, true, true, false, true, true)
+        val plan = EdlCompiler(StubSolver(boxes), StubPresence(keep))
+            .plan(cache, emptyList(), config(absentPolicy = AbsentPolicy.TRIM_AV))
+        assertEquals(2, plan.segments.size)
+        val seg0 = plan.segments[0]
+        val seg1 = plan.segments[1]
+        assertEquals(0L, seg0.inPtsUs)
+        assertEquals(pts[3] + 2L * 33_333L, seg0.outPtsUs)
+        assertEquals(166_666L, seg0.outPtsUs)
+        assertTrue(seg0.outPtsUs < pts[4], "cut tail must not pad dead air up to the next frame")
+        assertEquals(pts[5], seg1.inPtsUs)
+        assertEquals(pts[6] + 33_333L, seg1.outPtsUs)
+        assertTrue(seg0.outPtsUs <= seg1.inPtsUs, "segments must never overlap")
+        assertEquals(6, plan.keyframes.size)
+        var lastOut = Long.MIN_VALUE
+        for (kf in plan.keyframes) {
+            assertTrue(kf.outputPtsUs > lastOut)
+            lastOut = kf.outputPtsUs
+        }
+
+        val shortPts = longArrayOf(0L, 33_333L, 66_666L, 100_000L)
+        val shortDuration = 80_000L
+        val shortFrames = List(shortPts.size) { i ->
+            FrameDetections(shortPts[i], listOf(det(BoxPx(390f, 400f, 690f, 1000f))))
+        }
+        val shortCache = TrackCache(metadata(shortDuration), embeddingDim = 4, frames = shortFrames)
+        val shortBoxes = List(shortPts.size) { BoxPx(390f, 400f, 690f, 1000f) }
+        val allKeep = BooleanArray(shortPts.size) { true }
+        val shortPlan = EdlCompiler(StubSolver(shortBoxes), StubPresence(allKeep))
+            .plan(shortCache, emptyList(), config(absentPolicy = AbsentPolicy.TRIM_AV))
+        assertEquals(4, shortPlan.keyframes.size)
+        assertEquals(shortPts[3], shortPlan.keyframes.last().sourcePtsUs)
+        assertEquals(shortPts[3] + 33_333L, shortPlan.outputDurationUs)
+        assertEquals(shortPts[3] + 33_333L, shortPlan.sourceDurationUs)
+        assertTrue(shortPlan.segments.single().outPtsUs > shortPts[3])
     }
 
     @Test

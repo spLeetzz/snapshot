@@ -123,7 +123,9 @@ class TrajectoryPlanner(
         leftWall = leftWall.coerceIn(0f, srcWf)
         rightWall = rightWall.coerceIn(0f, srcWf)
         if (intruderCount == 0) {
-            return baseCrop.copy(cw = maxCw)
+            val half = maxCw * 0.5f
+            val cx = baseCrop.cx.coerceIn(half, srcWf - half)
+            return baseCrop.copy(cx = cx, cw = maxCw)
         }
 
         val halfFull = maxCw * 0.5f
@@ -226,64 +228,113 @@ class TrajectoryPlanner(
         val smoothedCx = gaussianSmooth(rawCx, mPts, sigmaUs)
         val smoothedCy = gaussianSmooth(rawCy, mPts, sigmaUs)
         val smoothedCh = gaussianSmooth(rawCh, mPts, sigmaUs)
-        val smoothedCw = gaussianSmooth(rawCw, mPts, sigmaCwUs)
-
         val widthRatePxPerSec = config.maxWidthRatePerSec * srcWf
-        val rateLimitedCw = rateLimitWidthBidirectional(smoothedCw, mPts, widthRatePxPerSec)
-
-        val clampedCx = FloatArray(m)
-        val clampedCy = FloatArray(m)
-        val clampedCh = FloatArray(m)
-        val requiredCw = FloatArray(m)
-        for (i in 0 until m) {
-            val smoothedCrop = CropRectPx(smoothedCx[i], smoothedCy[i], rateLimitedCw[i], smoothedCh[i])
-            val clamped = clampCropToBody(
-                crop = smoothedCrop,
-                body = stabilized[i],
-                margin = config.bodyMargin,
-                srcW = srcW,
-                srcH = srcH,
-                targetAr = targetAr,
-                minCh = minCh,
-            )
-            clampedCx[i] = clamped.cx
-            clampedCy[i] = clamped.cy
-            clampedCh[i] = clamped.ch
-            requiredCw[i] = clamped.cw
-        }
-
-        val widenedCw = envelopeWiden(rateLimitedCw, requiredCw, mPts, widthRatePxPerSec)
-        for (i in 0 until m) {
-            val needCh = widenedCw[i] / targetAr
-            if (clampedCh[i] < needCh) {
-                clampedCh[i] = min(maxCh, needCh)
-            }
-        }
-
         val polishSigmaUs = FINAL_POLISH_SIGMA_US.toDouble()
-        val polishedCx = gaussianSmooth(clampedCx, mPts, polishSigmaUs)
-        val polishedCy = gaussianSmooth(clampedCy, mPts, polishSigmaUs)
-        val polishedCw = gaussianSmooth(widenedCw, mPts, polishSigmaUs)
-        val polishedCh = gaussianSmooth(clampedCh, mPts, polishSigmaUs)
 
-        val crops = Array(m) { i ->
-            val polished = CropRectPx(polishedCx[i], polishedCy[i], polishedCw[i], polishedCh[i])
-            val bodyClamped = clampCropToBody(
-                crop = polished,
-                body = stabilized[i],
-                margin = config.bodyMargin,
-                srcW = srcW,
-                srcH = srcH,
-                targetAr = targetAr,
-                minCh = minCh,
-            )
-            val cw = min(bodyClamped.cw, min(srcWf, bodyClamped.ch * targetAr))
-            val ch = bodyClamped.ch
-            val halfCw = cw * 0.5f
-            val halfCh = ch * 0.5f
-            val cx = bodyClamped.cx.coerceIn(halfCw, srcWf - halfCw)
-            val cy = bodyClamped.cy.coerceIn(halfCh, srcHf - halfCh)
-            CropRectPx(cx, cy, cw, ch)
+        val crops: Array<CropRectPx>
+        if (config.strictSolo) {
+            val smoothedCw = gaussianSmooth(rawCw, mPts, sigmaCwUs)
+            val rateLimitedCw = rateLimitWidthBidirectional(smoothedCw, mPts, widthRatePxPerSec)
+
+            val clampedCx = FloatArray(m)
+            val clampedCy = FloatArray(m)
+            val clampedCh = FloatArray(m)
+            val requiredCw = FloatArray(m)
+            for (i in 0 until m) {
+                val smoothedCrop = CropRectPx(smoothedCx[i], smoothedCy[i], rateLimitedCw[i], smoothedCh[i])
+                val clamped = clampCropToBody(
+                    crop = smoothedCrop,
+                    body = stabilized[i],
+                    margin = config.bodyMargin,
+                    srcW = srcW,
+                    srcH = srcH,
+                    targetAr = targetAr,
+                    minCh = minCh,
+                )
+                clampedCx[i] = clamped.cx
+                clampedCy[i] = clamped.cy
+                clampedCh[i] = clamped.ch
+                requiredCw[i] = clamped.cw
+            }
+
+            val widenedCw = envelopeWiden(rateLimitedCw, requiredCw, mPts, widthRatePxPerSec)
+            for (i in 0 until m) {
+                val needCh = widenedCw[i] / targetAr
+                if (clampedCh[i] < needCh) {
+                    clampedCh[i] = min(maxCh, needCh)
+                }
+            }
+
+            val polishedCx = gaussianSmooth(clampedCx, mPts, polishSigmaUs)
+            val polishedCy = gaussianSmooth(clampedCy, mPts, polishSigmaUs)
+            val polishedCw = gaussianSmooth(widenedCw, mPts, polishSigmaUs)
+            val polishedCh = gaussianSmooth(clampedCh, mPts, polishSigmaUs)
+
+            crops = Array(m) { i ->
+                val polished = CropRectPx(polishedCx[i], polishedCy[i], polishedCw[i], polishedCh[i])
+                val bodyClamped = clampCropToBody(
+                    crop = polished,
+                    body = stabilized[i],
+                    margin = config.bodyMargin,
+                    srcW = srcW,
+                    srcH = srcH,
+                    targetAr = targetAr,
+                    minCh = minCh,
+                )
+                val cw = min(bodyClamped.cw, min(srcWf, bodyClamped.ch * targetAr))
+                val ch = bodyClamped.ch
+                val halfCw = cw * 0.5f
+                val halfCh = ch * 0.5f
+                val cx = bodyClamped.cx.coerceIn(halfCw, srcWf - halfCw)
+                val cy = bodyClamped.cy.coerceIn(halfCh, srcHf - halfCh)
+                CropRectPx(cx, cy, cw, ch)
+            }
+        } else {
+            val clampedCx = FloatArray(m)
+            val clampedCy = FloatArray(m)
+            val clampedCh = FloatArray(m)
+            for (i in 0 until m) {
+                val cw = min(srcWf, smoothedCh[i] * targetAr)
+                val smoothedCrop = CropRectPx(smoothedCx[i], smoothedCy[i], cw, smoothedCh[i])
+                val clamped = clampCropToBody(
+                    crop = smoothedCrop,
+                    body = stabilized[i],
+                    margin = config.bodyMargin,
+                    srcW = srcW,
+                    srcH = srcH,
+                    targetAr = targetAr,
+                    minCh = minCh,
+                )
+                clampedCx[i] = clamped.cx
+                clampedCy[i] = clamped.cy
+                clampedCh[i] = clamped.ch
+            }
+
+            val polishedCx = gaussianSmooth(clampedCx, mPts, polishSigmaUs)
+            val polishedCy = gaussianSmooth(clampedCy, mPts, polishSigmaUs)
+            val polishedCh = gaussianSmooth(clampedCh, mPts, polishSigmaUs)
+
+            crops = Array(m) { i ->
+                val ch = polishedCh[i]
+                val cw = min(srcWf, ch * targetAr)
+                val polished = CropRectPx(polishedCx[i], polishedCy[i], cw, ch)
+                val bodyClamped = clampCropToBody(
+                    crop = polished,
+                    body = stabilized[i],
+                    margin = config.bodyMargin,
+                    srcW = srcW,
+                    srcH = srcH,
+                    targetAr = targetAr,
+                    minCh = minCh,
+                )
+                val finalCh = bodyClamped.ch
+                val finalCw = min(srcWf, finalCh * targetAr)
+                val halfCw = finalCw * 0.5f
+                val halfCh = finalCh * 0.5f
+                val cx = bodyClamped.cx.coerceIn(halfCw, srcWf - halfCw)
+                val cy = bodyClamped.cy.coerceIn(halfCh, srcHf - halfCh)
+                CropRectPx(cx, cy, finalCw, finalCh)
+            }
         }
 
         val smoothedX1 = gaussianSmooth(FloatArray(m) { stabilized[it].x1 }, mPts, sigmaUs)
@@ -437,13 +488,15 @@ class TrajectoryPlanner(
 
         val wallLo = leftWall + half
         val wallHi = rightWall - half
-        if (wallLo <= wallHi) {
-            val wlo = max(lo, wallLo)
-            val whi = min(hi, wallHi)
-            if (wlo <= whi) {
-                lo = wlo
-                hi = whi
-            }
+        if (wallLo > wallHi) {
+            val wallCenter = (leftWall + rightWall) * 0.5f
+            return wallCenter.coerceIn(lo, hi)
+        }
+        val wlo = max(lo, wallLo)
+        val whi = min(hi, wallHi)
+        if (wlo <= whi) {
+            lo = wlo
+            hi = whi
         }
 
         if (lo > hi) {

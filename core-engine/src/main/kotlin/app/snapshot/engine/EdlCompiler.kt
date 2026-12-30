@@ -57,11 +57,7 @@ class EdlCompiler(
         val fullCrop = CropRectPx(srcWf * 0.5f, srcHf * 0.5f, srcWf, srcHf)
         val targetAr = config.outputSpec.aspectRatio
         val medianDeltaUs = medianFrameDeltaUs(ptsUs, meta.nominalFps)
-        val safeDurationUs = if (meta.durationUs > 0L) {
-            meta.durationUs
-        } else {
-            fallbackDurationUs(ptsUs, medianDeltaUs)
-        }
+        val safeDurationUs = max(meta.durationUs, fallbackDurationUs(ptsUs, medianDeltaUs))
         val sourceDurationUs = safeDurationUs
 
         val segments = ArrayList<EdlSegment>()
@@ -153,7 +149,11 @@ class EdlCompiler(
             } else {
                 lastFramePtsUs + medianDeltaUs
             }
-            var outPtsUs = min(nextPtsUs, durationUs)
+            val maxTailPtsUs = lastFramePtsUs + 2L * medianDeltaUs
+            var outPtsUs = minOf(nextPtsUs, maxTailPtsUs, durationUs)
+            if (outPtsUs <= lastFramePtsUs) {
+                outPtsUs = min(durationUs, lastFramePtsUs + max(1L, medianDeltaUs))
+            }
             if (outPtsUs <= inPtsUs) {
                 outPtsUs = min(durationUs, inPtsUs + max(1L, medianDeltaUs))
             }
