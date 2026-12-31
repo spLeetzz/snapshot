@@ -54,3 +54,6 @@
 - [x] Run `.github/workflows/export-models.yml` (`52874476318`) to export and verify `yolov9t_fp16.tflite` (`[1,480,480,3] -> [1,84,4725]`, `max_diff=0.003357`) and `reid_osnet_0287_fp16.tflite` (`[1,256,128,3] -> [1,256]`, `cos_sim=1.000000`, `max_diff=0.000003`, finite on zero crops)
 - [x] Bundle verified commercial-safe `.tflite` models into `app/src/main/assets/` (uncompressed `noCompress` for zero-copy `FileChannel.map` in `ModelStore`)
 - [ ] Build debug APK with bundled models via `Android CI` and test end-to-end Pass 1/2/3 + live preview + audio splice + MediaStore publish on Redmi Note 8 Pro via ADB
+
+- [x] Export & bundle `yolov9t_320.tflite` (320x320 `[1, 2100, 84]` channels-last) + `reid_osnet_0287.tflite` with DRQ/FP32 parity benchmark (`52879765793`)
+- [x] Ship Undo/Redo (`StudioEditHistory`), `BackHandler`, live GL preview provider, GPU failure cache, LUT pixel prep & adaptive 10/20 FPS Pass 1 (`9191f0a`)
