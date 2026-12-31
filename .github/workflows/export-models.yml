@@ -159,21 +159,73 @@ jobs:
           import onnxruntime as ort
           from ai_edge_litert.interpreter import Interpreter
 
-          onnx_path = "person-reidentification-retail-0267.onnx"
-          m = onnx.load(onnx_path)
+          orig_onnx_path = "person-reidentification-retail-0267.onnx"
+          onnx_path = "person-reidentification-retail-0267_clean.onnx"
+          m = onnx.load(orig_onnx_path)
           in_name = m.graph.input[0].name
+          out_name = m.graph.output[0].name
           in_dims = [(d.dim_value or d.dim_param) for d in m.graph.input[0].type.tensor_type.shape.dim]
-          print("Intel Re-ID ONNX input:", in_name, in_dims)
+          print("Intel Re-ID ONNX input:", in_name, in_dims, "output:", out_name)
+
+          # Rewrite the 3D [1, 256, 1] BatchNorm1d + scalar PRelu tail onto clean 2D [1, 256]
+          # ops (Mul + Add + LeakyRelu) so onnx2tf flatbuffer_direct preserves shape [1, 256].
+          inits = {t.name: onnx.numpy_helper.to_array(t) for t in m.graph.initializer}
+          gemm_idx = next(i for i, n in enumerate(m.graph.node) if n.op_type == "Gemm")
+          bn_node = next(n for n in m.graph.node[gemm_idx:] if n.op_type == "BatchNormalization")
+          prelu_node = next(n for n in m.graph.node[gemm_idx:] if n.op_type == "PRelu")
+
+          eps = 1e-5
+          for attr in bn_node.attribute:
+              if attr.name == "epsilon":
+                  eps = float(attr.f)
+
+          bn_w = inits[bn_node.input[1]].astype(np.float64)
+          bn_b = inits[bn_node.input[2]].astype(np.float64)
+          bn_mean = inits[bn_node.input[3]].astype(np.float64)
+          bn_var = inits[bn_node.input[4]].astype(np.float64)
+          scale = (bn_w / np.sqrt(bn_var + eps)).astype(np.float32).reshape(1, 256)
+          offset = (bn_b - bn_mean * (bn_w / np.sqrt(bn_var + eps))).astype(np.float32).reshape(1, 256)
+          prelu_alpha = float(inits["fc.2.weight"].reshape(-1)[0])
+          print(f"Rewriting Re-ID tail after Gemm idx={gemm_idx}: eps={eps}, prelu_alpha={prelu_alpha:.6f}")
+
+          gemm_out = m.graph.node[gemm_idx].output[0]
+          del m.graph.node[gemm_idx + 1:]
+
+          m.graph.initializer.append(onnx.numpy_helper.from_array(scale, name="tail_bn_scale"))
+          m.graph.initializer.append(onnx.numpy_helper.from_array(offset, name="tail_bn_offset"))
+          m.graph.node.extend([
+              onnx.helper.make_node("Mul", [gemm_out, "tail_bn_scale"], ["tail_bn_mul"], name="tail_bn_mul_node"),
+              onnx.helper.make_node("Add", ["tail_bn_mul", "tail_bn_offset"], ["tail_bn_out"], name="tail_bn_add_node"),
+              onnx.helper.make_node("LeakyRelu", ["tail_bn_out"], [out_name], name="tail_prelu_node", alpha=prelu_alpha),
+          ])
+          # Keep only referenced initializers and pin static [1, 3, 256, 128] -> [1, 256]
+          m.graph.input[0].type.tensor_type.shape.dim[0].dim_value = 1
+          m.graph.output[0].type.tensor_type.shape.dim[0].dim_value = 1
+          m.graph.output[0].type.tensor_type.shape.dim[1].dim_value = 256
+
           try:
               from onnxsim import simplify as onnx_simplify
               m_sim, ok = onnx_simplify(m, overwrite_input_shapes={in_name: [1, 3, 256, 128]})
               if ok:
                   m = m_sim
-                  print("Simplified Intel Re-ID ONNX with onnxsim")
+                  print("Simplified rewritten Intel Re-ID ONNX with onnxsim")
           except Exception as e:
               print("onnxsim skipped for Re-ID:", e)
           m = onnx.shape_inference.infer_shapes(m)
+          onnx.checker.check_model(m)
           onnx.save(m, onnx_path)
+
+          # Verify rewritten ONNX matches original untouched ONNX exactly
+          rng = np.random.default_rng(7)
+          x_nhwc = rng.standard_normal((1, 256, 128, 3)).astype(np.float32)
+          x_nchw = np.transpose(x_nhwc, (0, 3, 1, 2))
+          sess_orig = ort.InferenceSession(orig_onnx_path, providers=["CPUExecutionProvider"])
+          sess_clean = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+          y_ort = sess_orig.run(None, {in_name: x_nchw})[0].reshape(-1)
+          y_clean = sess_clean.run(None, {in_name: x_nchw})[0].reshape(-1)
+          rewrite_diff = float(np.max(np.abs(y_clean - y_ort)))
+          print(f"Re-ID tail rewrite max diff vs original ONNX: {rewrite_diff:.8f}")
+          assert rewrite_diff < 1e-4, f"Tail rewrite mismatch: {rewrite_diff}"
 
           subprocess.run(
               [
@@ -211,17 +263,14 @@ jobs:
           assert out["dtype"] == np.float32, f"Expected float32 output, got {out['dtype']}"
           assert int(np.prod(out["shape"])) == 256, f"Unexpected embedding dim: {out['shape']}"
 
-          rng = np.random.default_rng(7)
-          x_nhwc = rng.standard_normal((1, 256, 128, 3)).astype(np.float32)
           interp.set_tensor(inp["index"], x_nhwc)
           interp.invoke()
           y_lite = interp.get_tensor(out["index"]).reshape(-1)
           assert np.isfinite(y_lite).all(), "Non-finite Re-ID LiteRT output"
 
-          sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
-          y_ort = sess.run(None, {in_name: np.transpose(x_nhwc, (0, 3, 1, 2))})[0].reshape(-1)
           cos_sim = float(np.dot(y_lite, y_ort) / (np.linalg.norm(y_lite) * np.linalg.norm(y_ort) + 1e-12))
-          print(f"Re-ID cosine similarity vs ONNX: {cos_sim:.6f}")
+          max_diff = float(np.max(np.abs(y_lite - y_ort)))
+          print(f"Re-ID LiteRT vs original ONNX: cos_sim={cos_sim:.6f} max_diff={max_diff:.6f}")
           assert cos_sim > 0.999, f"Excessive Re-ID conversion drift: cos_sim={cos_sim}"
           PY
 
