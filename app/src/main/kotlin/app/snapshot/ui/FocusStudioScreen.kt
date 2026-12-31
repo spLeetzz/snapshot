@@ -1,5 +1,6 @@
 package app.snapshot.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -18,12 +19,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -51,6 +55,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -77,9 +82,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
@@ -102,6 +111,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -122,8 +132,12 @@ fun FocusStudioScreen(
     onBack: () -> Unit,
     onOpenQueue: () -> Unit,
     onAddAnchor: (TargetAnchor) -> Unit,
+    onRemoveAnchor: (Int) -> Unit,
     onClearAnchors: () -> Unit,
-    onUpdateControls: ((StudioControls) -> StudioControls) -> Unit,
+    onUpdateControls: (coalesceKey: String?, (StudioControls) -> StudioControls) -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onRetryAnalysis: () -> Unit,
     onExport: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -135,7 +149,6 @@ fun FocusStudioScreen(
 
     val exoPlayer = remember(video.uri) {
         ExoPlayer.Builder(context).build().apply {
-            applyVideoEffects(this, emptyList())
             setMediaItem(MediaItem.fromUri(video.uri))
             prepare()
             playWhenReady = false
@@ -155,7 +168,31 @@ fun FocusStudioScreen(
     var dragEnd by remember(video.uri) { mutableStateOf<Offset?>(null) }
     var showAdvanced by remember { mutableStateOf(false) }
     var previewEnabled by remember(video.uri) { mutableStateOf(false) }
+    var playerError by remember(video.uri) { mutableStateOf<String?>(null) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    BackHandler(enabled = true) {
+        if (showAdvanced) {
+            showAdvanced = false
+        } else {
+            onBack()
+        }
+    }
+
+    DisposableEffect(context, exoPlayer) {
+        val owner = context as? LifecycleOwner
+        if (owner == null) {
+            onDispose { }
+        } else {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_PAUSE) {
+                    exoPlayer.pause()
+                }
+            }
+            owner.lifecycle.addObserver(observer)
+            onDispose { owner.lifecycle.removeObserver(observer) }
+        }
+    }
 
     LaunchedEffect(video.uri) {
         val meta = withContext(Dispatchers.IO) {
@@ -193,6 +230,19 @@ fun FocusStudioScreen(
                     videoHeight = videoSize.height
                 }
             }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val msg = error.errorCodeName.ifBlank { error.message ?: "Playback error" }
+                if (previewEnabled) {
+                    previewEnabled = false
+                    runCatching {
+                        applyVideoEffects(exoPlayer, emptyList())
+                        exoPlayer.prepare()
+                    }
+                } else {
+                    playerError = msg
+                }
+            }
         }
         exoPlayer.addListener(listener)
         onDispose { exoPlayer.removeListener(listener) }
@@ -223,10 +273,21 @@ fun FocusStudioScreen(
     LaunchedEffect(canPreview) {
         if (!canPreview) previewEnabled = false
     }
+    val liveEdlRef = remember(exoPlayer) { AtomicReference<EdlPlan?>(null) }
+    SideEffect {
+        if (readyEdl != null) {
+            liveEdlRef.set(readyEdl)
+        }
+    }
     var hasAppliedPreviewEffect by remember(exoPlayer) { mutableStateOf(false) }
-    LaunchedEffect(previewActive, readyEdl) {
-        val effect = if (previewActive && readyEdl != null) {
-            runCatching { previewBundle?.previewEffectFactory?.invoke(readyEdl) }.getOrNull()
+    LaunchedEffect(previewActive) {
+        val initialEdl = readyEdl
+        val effect = if (previewActive && initialEdl != null) {
+            liveEdlRef.set(initialEdl)
+            runCatching {
+                previewBundle?.livePreviewEffectFactory?.invoke { liveEdlRef.get() ?: initialEdl }
+                    ?: previewBundle?.previewEffectFactory?.invoke(initialEdl)
+            }.getOrNull()
         } else {
             null
         }
@@ -238,6 +299,14 @@ fun FocusStudioScreen(
         if (exoPlayer.playbackState != Player.STATE_IDLE) {
             exoPlayer.seekTo(position)
             exoPlayer.playWhenReady = wasPlaying
+        }
+    }
+    LaunchedEffect(readyEdl, previewActive) {
+        // When paused in Preview mode and the user tweaks controls/anchors, nudge seek to refresh the displayed frame.
+        if (previewActive && hasAppliedPreviewEffect && readyEdl != null && !isPlaying &&
+            exoPlayer.playbackState != Player.STATE_IDLE
+        ) {
+            exoPlayer.seekTo(exoPlayer.currentPosition.coerceAtLeast(0L))
         }
     }
     val detections = detectionsProvider(currentPtsUs)
@@ -282,6 +351,28 @@ fun FocusStudioScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = onUndo, enabled = state.canUndo) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Undo,
+                            contentDescription = stringResource(R.string.undo),
+                            tint = if (state.canUndo) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                            },
+                        )
+                    }
+                    IconButton(onClick = onRedo, enabled = state.canRedo) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Redo,
+                            contentDescription = stringResource(R.string.redo),
+                            tint = if (state.canRedo) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                            },
+                        )
+                    }
                     QueueStatusPill(jobs = jobs, onClick = onOpenQueue)
                     Spacer(Modifier.size(8.dp))
                 },
@@ -524,6 +615,35 @@ fun FocusStudioScreen(
                             )
                         }
                     }
+                    val playbackErr = playerError
+                    if (playbackErr != null) {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .background(Color.Black.copy(alpha = 0.78f))
+                                .padding(16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = stringResource(R.string.player_error, playbackErr),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.White,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Button(
+                                    onClick = {
+                                        playerError = null
+                                        exoPlayer.prepare()
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Text(stringResource(R.string.retry))
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -585,10 +705,10 @@ fun FocusStudioScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(
+                    itemsIndexed(
                         items = readyEdl.anomalies,
-                        key = { "${it.kind}:${it.ptsUs}" },
-                    ) { anomaly ->
+                        key = { idx, it -> "${idx}:${it.kind}:${it.ptsUs}" },
+                    ) { _, anomaly ->
                         AssistChip(
                             onClick = { seekTo(anomaly.ptsUs) },
                             label = { Text(anomaly.label) },
@@ -656,11 +776,21 @@ fun FocusStudioScreen(
                         color = MaterialTheme.colorScheme.errorContainer,
                         contentColor = MaterialTheme.colorScheme.onErrorContainer,
                     ) {
-                        Text(
-                            text = stringResource(R.string.analysis_failed, analysis.message),
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(12.dp),
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.analysis_failed, analysis.message),
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = onRetryAnalysis) {
+                                Text(stringResource(R.string.retry))
+                            }
+                        }
                     }
                 }
                 else -> Unit
@@ -697,13 +827,45 @@ fun FocusStudioScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = stringResource(R.string.anchor_count, state.anchors.size),
+                            text = stringResource(
+                                if (state.anchors.size == 1) R.string.anchor_count else R.string.anchor_count_many,
+                                state.anchors.size,
+                            ),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f),
                         )
                         TextButton(onClick = onClearAnchors) {
                             Text(stringResource(R.string.clear))
+                        }
+                    }
+                    LazyRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 4.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        itemsIndexed(
+                            items = state.anchors,
+                            key = { idx, a -> "${idx}:${a.ptsUs}" },
+                        ) { idx, anchor ->
+                            AssistChip(
+                                onClick = { seekTo(anchor.ptsUs) },
+                                label = { Text(formatPtsUs(anchor.ptsUs)) },
+                                trailingIcon = {
+                                    IconButton(
+                                        onClick = { onRemoveAnchor(idx) },
+                                        modifier = Modifier.size(18.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = stringResource(R.string.remove_anchor),
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
+                                },
+                            )
                         }
                     }
                 }
@@ -719,7 +881,7 @@ fun FocusStudioScreen(
             PolicySegmentedControl(
                 selected = state.controls.absentPolicy,
                 onSelect = { policy ->
-                    onUpdateControls { it.copy(absentPolicy = policy) }
+                    onUpdateControls(null) { it.copy(absentPolicy = policy) }
                 },
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
@@ -729,7 +891,7 @@ fun FocusStudioScreen(
                 subtitle = stringResource(R.string.strict_solo_desc),
                 checked = state.controls.strictSolo,
                 onCheckedChange = { checked ->
-                    onUpdateControls { it.copy(strictSolo = checked) }
+                    onUpdateControls(null) { it.copy(strictSolo = checked) }
                 },
             )
             ToggleRow(
@@ -737,7 +899,7 @@ fun FocusStudioScreen(
                 subtitle = stringResource(R.string.reels_safe_zone_desc),
                 checked = state.controls.reelsSafeZone,
                 onCheckedChange = { checked ->
-                    onUpdateControls { it.copy(reelsSafeZone = checked) }
+                    onUpdateControls(null) { it.copy(reelsSafeZone = checked) }
                 },
             )
             ToggleRow(
@@ -745,7 +907,7 @@ fun FocusStudioScreen(
                 subtitle = stringResource(R.string.inverse_redact_desc),
                 checked = state.controls.inverseRedact,
                 onCheckedChange = { checked ->
-                    onUpdateControls { it.copy(inverseRedact = checked) }
+                    onUpdateControls(null) { it.copy(inverseRedact = checked) }
                 },
             )
             TextButton(
@@ -816,25 +978,29 @@ private fun TimelineScrubber(
     val palette = LocalSnapshotPalette.current
     val trackColor = MaterialTheme.colorScheme.surfaceVariant
     val primaryColor = MaterialTheme.colorScheme.primary
+    val latestDurationUs = rememberUpdatedState(durationUs)
+    val latestOnSeek = rememberUpdatedState(onSeek)
     Box(
         modifier = modifier
             .height(32.dp)
-            .pointerInput(durationUs) {
-                val trackWidth = size.width.toFloat()
+            .pointerInput(Unit) {
                 detectTapGestures { offset ->
-                    if (durationUs > 0L && trackWidth > 0f) {
+                    val trackWidth = size.width.toFloat()
+                    val dur = latestDurationUs.value
+                    if (dur > 0L && trackWidth > 0f) {
                         val fraction = (offset.x / trackWidth).coerceIn(0f, 1f)
-                        onSeek((fraction * durationUs.toFloat()).toLong())
+                        latestOnSeek.value((fraction * dur.toFloat()).toLong())
                     }
                 }
             }
-            .pointerInput(durationUs) {
-                val trackWidth = size.width.toFloat()
+            .pointerInput(Unit) {
                 detectDragGestures { change, _ ->
                     change.consume()
-                    if (durationUs > 0L && trackWidth > 0f) {
+                    val trackWidth = size.width.toFloat()
+                    val dur = latestDurationUs.value
+                    if (dur > 0L && trackWidth > 0f) {
                         val fraction = (change.position.x / trackWidth).coerceIn(0f, 1f)
-                        onSeek((fraction * durationUs.toFloat()).toLong())
+                        latestOnSeek.value((fraction * dur.toFloat()).toLong())
                     }
                 }
             },
@@ -1030,7 +1196,7 @@ private fun ToggleRow(
 @Composable
 private fun AdvancedControls(
     controls: StudioControls,
-    onChange: ((StudioControls) -> StudioControls) -> Unit,
+    onChange: (coalesceKey: String?, (StudioControls) -> StudioControls) -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -1049,35 +1215,35 @@ private fun AdvancedControls(
             valueLabel = "${(controls.bodyMargin * 100f).roundToInt()}%",
             value = controls.bodyMargin,
             range = 0.05f..0.50f,
-            onValueChange = { value -> onChange { it.copy(bodyMargin = value) } },
+            onValueChange = { value -> onChange("bodyMargin") { it.copy(bodyMargin = value) } },
         )
         SliderRow(
             title = stringResource(R.string.reid_threshold),
             valueLabel = String.format(Locale.US, "%.2f", controls.reidThreshold),
             value = controls.reidThreshold,
             range = 0.30f..0.95f,
-            onValueChange = { value -> onChange { it.copy(reidThreshold = value) } },
+            onValueChange = { value -> onChange("reidThreshold") { it.copy(reidThreshold = value) } },
         )
         SliderRow(
             title = stringResource(R.string.grace_hold),
             valueLabel = "${controls.graceHoldUs / 1000L} ms",
             value = (controls.graceHoldUs / 1000L).toFloat(),
             range = 0f..500f,
-            onValueChange = { value -> onChange { it.copy(graceHoldUs = (value * 1000f).toLong()) } },
+            onValueChange = { value -> onChange("graceHoldUs") { it.copy(graceHoldUs = (value * 1000f).toLong()) } },
         )
         SliderRow(
             title = stringResource(R.string.strict_min_aspect),
             valueLabel = String.format(Locale.US, "%.2f", controls.strictMinAspectRatio),
             value = controls.strictMinAspectRatio,
             range = 0.30f..1.0f,
-            onValueChange = { value -> onChange { it.copy(strictMinAspectRatio = value) } },
+            onValueChange = { value -> onChange("strictMinAspectRatio") { it.copy(strictMinAspectRatio = value) } },
         )
         Spacer(Modifier.height(4.dp))
         ToggleRow(
             title = stringResource(R.string.prefer_hevc),
             subtitle = stringResource(R.string.prefer_hevc_desc),
             checked = controls.preferHevc,
-            onCheckedChange = { checked -> onChange { it.copy(preferHevc = checked) } },
+            onCheckedChange = { checked -> onChange(null) { it.copy(preferHevc = checked) } },
         )
     }
 }

@@ -3,11 +3,14 @@ package app.snapshot
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -47,7 +50,7 @@ class SnapshotApplication : Application() {
         ensureNotificationChannel()
         PipelineRegistry.factory = { ctx ->
             val appCtx = ctx.applicationContext
-            val stridePolicy = Pass1StridePolicy()
+            val stridePolicy = Pass1StridePolicy.adaptive()
             PipelineBundle(
                 proxyAnalyzer = Pass1ProxyAnalyzer(
                     context = appCtx,
@@ -65,6 +68,7 @@ class SnapshotApplication : Application() {
                     audioProcessorFactory = { segments -> SpliceFadeAudioProcessor(segments) },
                 ),
                 previewEffectFactory = { edl -> SnapshotGlEffect(edl, useSourcePts = true) },
+                livePreviewEffectFactory = { provider -> SnapshotGlEffect(provider, useSourcePts = true) },
                 onThermalPacingChanged = { pacing ->
                     stridePolicy.thermalStrideMultiplier = pacing.strideMultiplier
                 },
@@ -98,6 +102,11 @@ fun SnapshotApp(viewModel: SnapshotViewModel) {
         var showQueue by remember { mutableStateOf(false) }
         val exportQueuedMessage = stringResource(R.string.export_queued)
         val exportFailedMessage = stringResource(R.string.export_queue_failed)
+        val viewQueueLabel = stringResource(R.string.view_queue)
+
+        BackHandler(enabled = showQueue) {
+            showQueue = false
+        }
 
         Box(modifier = Modifier.fillMaxSize()) {
             val currentStudio = studio
@@ -115,14 +124,29 @@ fun SnapshotApp(viewModel: SnapshotViewModel) {
                     onBack = viewModel::closeStudio,
                     onOpenQueue = { showQueue = true },
                     onAddAnchor = viewModel::addAnchor,
+                    onRemoveAnchor = viewModel::removeAnchor,
                     onClearAnchors = viewModel::clearAnchors,
-                    onUpdateControls = viewModel::updateControls,
+                    onUpdateControls = { coalesceKey, transform ->
+                        viewModel.updateControls(coalesceKey = coalesceKey, transform = transform)
+                    },
+                    onUndo = viewModel::undo,
+                    onRedo = viewModel::redo,
+                    onRetryAnalysis = viewModel::retryAnalysis,
                     onExport = {
                         viewModel.enqueueExport { queued ->
                             scope.launch {
-                                snackbarHostState.showSnackbar(
-                                    if (queued) exportQueuedMessage else exportFailedMessage
-                                )
+                                if (queued) {
+                                    val res = snackbarHostState.showSnackbar(
+                                        message = exportQueuedMessage,
+                                        actionLabel = viewQueueLabel,
+                                        duration = SnackbarDuration.Short,
+                                    )
+                                    if (res == SnackbarResult.ActionPerformed) {
+                                        showQueue = true
+                                    }
+                                } else {
+                                    snackbarHostState.showSnackbar(exportFailedMessage)
+                                }
                             }
                         }
                     },

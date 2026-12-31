@@ -1,6 +1,7 @@
 package app.snapshot.ml
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.gpu.CompatibilityList
@@ -83,18 +84,19 @@ class ModelStore(private val context: Context) : AutoCloseable {
         check(!closed) { "ModelStore is closed" }
         val modelBuffer = mapAsset(assetName) ?: return null
 
-        if (preferGpu) {
+        if (preferGpu && !isGpuKnownUnsupported(assetName)) {
             val gpuHandle = tryOpenWithGpu(assetName, modelBuffer)
             if (gpuHandle != null) {
                 handles.add(gpuHandle)
                 return gpuHandle
             }
+            markGpuUnsupported(assetName)
         }
 
         val cpuHandle = try {
             modelBuffer.rewind()
             val options = Interpreter.Options()
-                .setNumThreads(CPU_THREADS)
+                .setNumThreads(optimalCpuThreads())
                 .setUseXNNPACK(true)
             val interpreter = Interpreter(modelBuffer, options)
             ModelHandle(
@@ -149,6 +151,31 @@ class ModelStore(private val context: Context) : AutoCloseable {
             Log.w(TAG, "GPU delegate unavailable for $assetName; falling back to XNNPACK CPU", t)
         }
         return null
+    }
+
+    private fun isGpuKnownUnsupported(assetName: String): Boolean {
+        return try {
+            val prefs = context.getSharedPreferences(GPU_PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.getString(gpuFailureKey(assetName), null) == Build.FINGERPRINT
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun markGpuUnsupported(assetName: String) {
+        try {
+            val prefs = context.getSharedPreferences(GPU_PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putString(gpuFailureKey(assetName), Build.FINGERPRINT).apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun gpuFailureKey(assetName: String): String =
+        "gpu_fail_v${GPU_CACHE_VERSION}_$assetName"
+
+    private fun optimalCpuThreads(): Int {
+        val cores = Runtime.getRuntime().availableProcessors()
+        return cores.coerceIn(2, MAX_CPU_THREADS)
     }
 
     private fun closeDelegateQuietly(delegate: GpuDelegate) {
@@ -209,13 +236,15 @@ class ModelStore(private val context: Context) : AutoCloseable {
     }
 
     companion object {
-        /** Default YOLOv9-T (MIT) FP16 detector asset in `app/src/main/assets/`. */
-        const val ASSET_YOLO_DETECTOR: String = "yolov9t_fp16.tflite"
+        /** Default YOLOv9-T (MIT, 320x320) detector asset in `app/src/main/assets/`. */
+        const val ASSET_YOLO_DETECTOR: String = "yolov9t_320.tflite"
 
-        /** Default Intel OmniScaleNet Re-ID 0287 (Apache-2.0) FP16 embedder asset in `app/src/main/assets/`. */
-        const val ASSET_OSNET_EMBEDDER: String = "reid_osnet_0287_fp16.tflite"
+        /** Default Intel OmniScaleNet Re-ID 0287 (Apache-2.0) embedder asset in `app/src/main/assets/`. */
+        const val ASSET_OSNET_EMBEDDER: String = "reid_osnet_0287.tflite"
 
-        private const val CPU_THREADS = 4
+        private const val MAX_CPU_THREADS = 4
+        private const val GPU_PREFS_NAME = "snapshot_model_store_prefs"
+        private const val GPU_CACHE_VERSION = 2
         private const val TAG = "ModelStore"
     }
 }

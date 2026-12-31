@@ -1,6 +1,7 @@
 package app.snapshot.media.gl
 
 import android.content.Context
+import android.opengl.EGL14
 import android.opengl.GLES20
 import android.opengl.GLES30
 import androidx.media3.common.VideoFrameProcessingException
@@ -22,9 +23,15 @@ import app.snapshot.model.MutableKeyframeSample
 class SnapshotGlShaderProgram @Suppress("UNUSED_PARAMETER") constructor(
     context: Context,
     useHdr: Boolean,
-    private val edlPlan: EdlPlan,
+    private val edlProvider: () -> EdlPlan,
     private val useSourcePts: Boolean,
 ) : BaseGlShaderProgram(useHdr, /* texturePoolCapacity= */ 2) {
+    constructor(
+        context: Context,
+        useHdr: Boolean,
+        edlPlan: EdlPlan,
+        useSourcePts: Boolean,
+    ) : this(context, useHdr, { edlPlan }, useSourcePts)
 
     private val sample = MutableKeyframeSample()
     private val uniforms = MutableShaderUniforms()
@@ -52,7 +59,7 @@ class SnapshotGlShaderProgram @Suppress("UNUSED_PARAMETER") constructor(
     private var uBlurBgGainLoc = -1
 
     init {
-        if (edlPlan.keyframes.isEmpty()) {
+        if (edlProvider().keyframes.isEmpty()) {
             throw VideoFrameProcessingException("SnapshotGlShaderProgram requires a non-empty EdlPlan")
         }
         try {
@@ -84,7 +91,7 @@ class SnapshotGlShaderProgram @Suppress("UNUSED_PARAMETER") constructor(
         if (inputWidth <= 0 || inputHeight <= 0) {
             throw VideoFrameProcessingException("Invalid input dimensions: ${inputWidth}x$inputHeight")
         }
-        val outSpec = edlPlan.outputSpec
+        val outSpec = edlProvider().outputSpec
         val width = outSpec.width
         val height = outSpec.height
         if (width <= 0 || height <= 0) {
@@ -112,20 +119,22 @@ class SnapshotGlShaderProgram @Suppress("UNUSED_PARAMETER") constructor(
             )
         }
 
+        val activeEdl = edlProvider()
+        if (activeEdl.keyframes.isEmpty()) return
         if (useSourcePts) {
-            edlPlan.evaluateSourceInto(presentationTimeUs, sample)
+            activeEdl.evaluateSourceInto(presentationTimeUs, sample)
         } else {
-            edlPlan.evaluateOutputInto(presentationTimeUs, sample)
+            activeEdl.evaluateOutputInto(presentationTimeUs, sample)
         }
-        val coordW = if (edlPlan.sourceWidth > 0) edlPlan.sourceWidth else srcW
-        val coordH = if (edlPlan.sourceHeight > 0) edlPlan.sourceHeight else srcH
+        val coordW = if (activeEdl.sourceWidth > 0) activeEdl.sourceWidth else srcW
+        val coordH = if (activeEdl.sourceHeight > 0) activeEdl.sourceHeight else srcH
         ShaderUniformMath.computeInto(
             sample,
             coordW,
             coordH,
             outW,
             outH,
-            edlPlan.fallbackBackground,
+            activeEdl.fallbackBackground,
             uniforms,
         )
 
@@ -182,22 +191,29 @@ class SnapshotGlShaderProgram @Suppress("UNUSED_PARAMETER") constructor(
     }
 
     override fun release() {
+        val hasGlContext = EGL14.eglGetCurrentContext() != EGL14.EGL_NO_CONTEXT
         var failure: VideoFrameProcessingException? = null
-        try {
-            super.release()
-        } catch (e: VideoFrameProcessingException) {
-            failure = e
-        }
-        try {
-            blurPass.release()
-        } catch (e: GlUtil.GlException) {
-            if (failure == null) {
-                failure = VideoFrameProcessingException("Failed to release DualKawaseBlurPass", e)
+        if (hasGlContext) {
+            try {
+                super.release()
+            } catch (e: VideoFrameProcessingException) {
+                failure = e
             }
+            try {
+                blurPass.release()
+            } catch (e: GlUtil.GlException) {
+                if (failure == null) {
+                    failure = VideoFrameProcessingException("Failed to release DualKawaseBlurPass", e)
+                }
+            }
+            deleteProgramQuietly()
+            quad.release()
+            failure?.let { throw it }
+        } else {
+            blurPass.resetHandlesWithoutGl()
+            programId = 0
+            deleteProgramQuietly()
         }
-        deleteProgramQuietly()
-        quad.release()
-        failure?.let { throw it }
     }
 
     private fun deleteProgramQuietly() {

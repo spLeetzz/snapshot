@@ -345,6 +345,18 @@ class MlPipelineTest {
     }
 
     @Test
+    fun `shouldEmbedSmart adapts cadence between solo and multi-subject frames`() {
+        assertTrue(OsNetEmbedder.shouldEmbedSmart(1, 0L, null, 0, hasCompetingTracks = false))
+        assertTrue(OsNetEmbedder.shouldEmbedSmart(1, 100_000L, 0L, 1, hasCompetingTracks = false))
+        // Solo cruise waits 1.0s after the first 2 appearances.
+        assertFalse(OsNetEmbedder.shouldEmbedSmart(1, 900_000L, 100_000L, 2, hasCompetingTracks = false))
+        assertTrue(OsNetEmbedder.shouldEmbedSmart(1, 1_100_000L, 100_000L, 2, hasCompetingTracks = false))
+        // Multi-subject scenes embed at 400ms cadence.
+        assertFalse(OsNetEmbedder.shouldEmbedSmart(1, 499_999L, 100_000L, 2, hasCompetingTracks = true))
+        assertTrue(OsNetEmbedder.shouldEmbedSmart(1, 500_000L, 100_000L, 2, hasCompetingTracks = true))
+    }
+
+    @Test
     fun `OnlineAssocTracker maintains stable ids across irregular VFR timestamps`() {
         val tracker = OnlineAssocTracker()
         val times = longArrayOf(0L, 25_000L, 85_000L, 118_000L)

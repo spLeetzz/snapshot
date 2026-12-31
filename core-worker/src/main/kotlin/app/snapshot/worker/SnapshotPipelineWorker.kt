@@ -50,6 +50,8 @@ class PipelineBundle(
     val renderPipeline: RenderPipeline,
     /** Builds the live Media3 [Effect] for the studio preview from the current [EdlPlan]. */
     val previewEffectFactory: ((EdlPlan) -> Effect)? = null,
+    /** Builds a live-updating Media3 [Effect] that reads the latest [EdlPlan] per frame without rebuilding ExoPlayer's GL pipeline. */
+    val livePreviewEffectFactory: ((() -> EdlPlan) -> Effect)? = null,
     /** Receives thermal pacing changes so Pass 1 stride can adapt dynamically on hot devices. */
     val onThermalPacingChanged: ((ThermalPacing) -> Unit)? = null,
 )

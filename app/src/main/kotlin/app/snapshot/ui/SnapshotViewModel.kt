@@ -30,6 +30,7 @@ import app.snapshot.worker.TrackCacheFiles
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,7 +61,7 @@ data class StudioControls(
     val inverseRedact: Boolean = false,
     val bodyMargin: Float = 0.20f,
     val reidThreshold: Float = 0.62f,
-    val graceHoldUs: Long = 100_000L,
+    val graceHoldUs: Long = 150_000L,
     val strictMinAspectRatio: Float = 0.4375f,
     val preferHevc: Boolean = false,
 ) {
@@ -89,11 +90,90 @@ sealed interface StudioAnalysis {
     data class Failed(val message: String) : StudioAnalysis
 }
 
+data class StudioEditSnapshot(
+    val anchors: List<TargetAnchor>,
+    val controls: StudioControls,
+)
+
+/**
+ * Bounded Undo/Redo stack for Focus Studio edits.
+ * Continuous slider adjustments sharing the same [coalesceKey] within [coalesceWindowMs]
+ * collapse into a single undo entry so dragging a slider undoes cleanly in one tap.
+ */
+internal class StudioEditHistory(
+    private val maxEntries: Int = MAX_ENTRIES,
+    private val coalesceWindowMs: Long = COALESCE_WINDOW_MS,
+) {
+    private val undoStack = ArrayDeque<StudioEditSnapshot>()
+    private val redoStack = ArrayDeque<StudioEditSnapshot>()
+    private var lastCoalesceKey: String? = null
+    private var lastEditTimeMs: Long = 0L
+
+    val canUndo: Boolean get() = undoStack.isNotEmpty()
+    val canRedo: Boolean get() = redoStack.isNotEmpty()
+
+    fun recordBeforeChange(
+        before: StudioEditSnapshot,
+        coalesceKey: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val shouldCoalesce = coalesceKey != null &&
+            coalesceKey == lastCoalesceKey &&
+            undoStack.isNotEmpty() &&
+            nowMs - lastEditTimeMs <= coalesceWindowMs
+        if (!shouldCoalesce) {
+            if (undoStack.size >= maxEntries) {
+                undoStack.removeFirst()
+            }
+            undoStack.addLast(before)
+        }
+        redoStack.clear()
+        lastCoalesceKey = coalesceKey
+        lastEditTimeMs = nowMs
+    }
+
+    fun undo(current: StudioEditSnapshot): StudioEditSnapshot? {
+        if (undoStack.isEmpty()) return null
+        val previous = undoStack.removeLast()
+        if (redoStack.size >= maxEntries) {
+            redoStack.removeFirst()
+        }
+        redoStack.addLast(current)
+        lastCoalesceKey = null
+        return previous
+    }
+
+    fun redo(current: StudioEditSnapshot): StudioEditSnapshot? {
+        if (redoStack.isEmpty()) return null
+        val next = redoStack.removeLast()
+        if (undoStack.size >= maxEntries) {
+            undoStack.removeFirst()
+        }
+        undoStack.addLast(current)
+        lastCoalesceKey = null
+        return next
+    }
+
+    fun clear() {
+        undoStack.clear()
+        redoStack.clear()
+        lastCoalesceKey = null
+        lastEditTimeMs = 0L
+    }
+
+    companion object {
+        const val MAX_ENTRIES = 50
+        const val COALESCE_WINDOW_MS = 800L
+    }
+}
+
 data class StudioUiState(
     val video: GalleryVideo,
     val anchors: List<TargetAnchor> = emptyList(),
     val controls: StudioControls = StudioControls(),
     val analysis: StudioAnalysis = StudioAnalysis.Idle,
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
 )
 
 class SnapshotViewModel(application: Application) : AndroidViewModel(application) {
@@ -110,6 +190,7 @@ class SnapshotViewModel(application: Application) : AndroidViewModel(application
 
     @Volatile
     private var cachedTrack: TrackCache? = null
+    private val editHistory = StudioEditHistory()
     private var analysisJob: Job? = null
     private var planJob: Job? = null
     private var planGeneration: Long = 0L
@@ -143,12 +224,14 @@ class SnapshotViewModel(application: Application) : AndroidViewModel(application
             ) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun refreshGallery() {
+    fun refreshGallery(silent: Boolean = false) {
         if (!hasMediaPermission()) {
             _galleryState.value = GalleryUiState.PermissionRequired
             return
         }
-        _galleryState.value = GalleryUiState.Loading
+        if (!silent || _galleryState.value !is GalleryUiState.Ready) {
+            _galleryState.value = GalleryUiState.Loading
+        }
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) { runCatching { queryVideos() } }
             _galleryState.value = result.fold(
@@ -188,6 +271,7 @@ class SnapshotViewModel(application: Application) : AndroidViewModel(application
         analysisJob?.cancel()
         planJob?.cancel()
         cachedTrack = null
+        editHistory.clear()
         planGeneration++
         _studio.value = StudioUiState(video = video)
         startAnalysis(video)
@@ -198,29 +282,99 @@ class SnapshotViewModel(application: Application) : AndroidViewModel(application
         planJob?.cancel()
         planGeneration++
         cachedTrack = null
+        editHistory.clear()
         _studio.value = null
+    }
+
+    fun retryAnalysis() {
+        val current = _studio.value ?: return
+        cachedTrack = null
+        startAnalysis(current.video)
     }
 
     fun addAnchor(anchor: TargetAnchor) {
         val current = _studio.value ?: return
         val remaining = current.anchors.filter { abs(it.ptsUs - anchor.ptsUs) > ANCHOR_MERGE_WINDOW_US }
         val anchors = (remaining + anchor).sortedBy { it.ptsUs }
-        _studio.value = current.copy(anchors = anchors)
+        if (anchors == current.anchors) return
+        editHistory.recordBeforeChange(StudioEditSnapshot(current.anchors, current.controls))
+        _studio.value = current.copy(
+            anchors = anchors,
+            canUndo = editHistory.canUndo,
+            canRedo = editHistory.canRedo,
+        )
+        if (cachedTrack != null) replanNow(current.video.uri)
+    }
+
+    fun removeAnchor(index: Int) {
+        val current = _studio.value ?: return
+        if (index !in current.anchors.indices) return
+        editHistory.recordBeforeChange(StudioEditSnapshot(current.anchors, current.controls))
+        val anchors = current.anchors.filterIndexed { idx, _ -> idx != index }
+        _studio.value = current.copy(
+            anchors = anchors,
+            canUndo = editHistory.canUndo,
+            canRedo = editHistory.canRedo,
+        )
         if (cachedTrack != null) replanNow(current.video.uri)
     }
 
     fun clearAnchors() {
         val current = _studio.value ?: return
         if (current.anchors.isEmpty()) return
-        _studio.value = current.copy(anchors = emptyList())
+        editHistory.recordBeforeChange(StudioEditSnapshot(current.anchors, current.controls))
+        _studio.value = current.copy(
+            anchors = emptyList(),
+            canUndo = editHistory.canUndo,
+            canRedo = editHistory.canRedo,
+        )
         if (cachedTrack != null) replanNow(current.video.uri)
     }
 
-    fun updateControls(transform: (StudioControls) -> StudioControls) {
+    fun updateControls(
+        coalesceKey: String? = null,
+        transform: (StudioControls) -> StudioControls,
+    ) {
         val current = _studio.value ?: return
-        val updated = current.copy(controls = transform(current.controls))
+        val nextControls = transform(current.controls)
+        if (nextControls == current.controls) return
+        editHistory.recordBeforeChange(
+            before = StudioEditSnapshot(current.anchors, current.controls),
+            coalesceKey = coalesceKey,
+        )
+        val updated = current.copy(
+            controls = nextControls,
+            canUndo = editHistory.canUndo,
+            canRedo = editHistory.canRedo,
+        )
         _studio.value = updated
-        if (cachedTrack != null) replanNow(updated.video.uri)
+        if (cachedTrack != null) {
+            replanNow(updated.video.uri, debounceMs = if (coalesceKey != null) SLIDER_REPLAN_DEBOUNCE_MS else 0L)
+        }
+    }
+
+    fun undo() {
+        val current = _studio.value ?: return
+        val previous = editHistory.undo(StudioEditSnapshot(current.anchors, current.controls)) ?: return
+        _studio.value = current.copy(
+            anchors = previous.anchors,
+            controls = previous.controls,
+            canUndo = editHistory.canUndo,
+            canRedo = editHistory.canRedo,
+        )
+        if (cachedTrack != null) replanNow(current.video.uri)
+    }
+
+    fun redo() {
+        val current = _studio.value ?: return
+        val next = editHistory.redo(StudioEditSnapshot(current.anchors, current.controls)) ?: return
+        _studio.value = current.copy(
+            anchors = next.anchors,
+            controls = next.controls,
+            canUndo = editHistory.canUndo,
+            canRedo = editHistory.canRedo,
+        )
+        if (cachedTrack != null) replanNow(current.video.uri)
     }
 
     fun detectionsAt(sourcePtsUs: Long): List<Detection> {
@@ -263,7 +417,6 @@ class SnapshotViewModel(application: Application) : AndroidViewModel(application
         )
         viewModelScope.launch {
             val queued = withContext(Dispatchers.IO) { runCatching { queue.enqueue(request) }.isSuccess }
-            if (queued) closeStudio()
             onDone(queued)
         }
     }
@@ -326,7 +479,7 @@ class SnapshotViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun replanNow(uri: Uri) {
+    private fun replanNow(uri: Uri, debounceMs: Long = 0L) {
         val track = cachedTrack ?: return
         val current = _studio.value ?: return
         if (current.video.uri != uri) return
@@ -336,6 +489,10 @@ class SnapshotViewModel(application: Application) : AndroidViewModel(application
         val config = current.controls.toPipelineConfig()
         planJob?.cancel()
         planJob = viewModelScope.launch {
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+                if (generation != planGeneration) return@launch
+            }
             val result = withContext(Dispatchers.Default) {
                 runCatching {
                     val bundle = factory.invoke(appContext)
@@ -468,5 +625,6 @@ class SnapshotViewModel(application: Application) : AndroidViewModel(application
     companion object {
         private const val ANCHOR_MERGE_WINDOW_US = 400_000L
         private const val DETECTION_TOLERANCE_US = 250_000L
+        private const val SLIDER_REPLAN_DEBOUNCE_MS = 60L
     }
 }

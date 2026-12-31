@@ -60,7 +60,7 @@ data class RawDetection(
 class YoloDetector(
     modelStore: ModelStore,
     assetName: String = ModelStore.ASSET_YOLO_DETECTOR,
-    val inputSize: Int = DEFAULT_INPUT_SIZE,
+    requestedInputSize: Int = AUTO_INPUT_SIZE,
     val confThreshold: Float = DEFAULT_CONF_THRESHOLD,
     val iouThreshold: Float = DEFAULT_IOU_THRESHOLD,
     val classFilter: Int? = null,
@@ -75,16 +75,20 @@ class YoloDetector(
     }
     private val interpreter: Interpreter = handle.interpreter
 
+    /** Resolved square input dimension read from the loaded model tensor (e.g. 320 or 480). */
+    val inputSize: Int
+
     private val channelsFirst: Boolean
     private val numChannels: Int
     private val numBoxes: Int
 
     private val inputBuffer: ByteBuffer
     private val inputFloatBuffer: FloatBuffer?
-    private val inputQuantMul: Float
-    private val inputQuantAdd: Float
-    private val inputQuantMin: Int
-    private val inputQuantMax: Int
+    private val rgbaScratch: ByteArray
+    private val inputFloatScratch: FloatArray?
+    private val inputByteScratch: ByteArray?
+    private val floatLut: FloatArray?
+    private val quantLut: ByteArray?
 
     private val outputBuffer: ByteBuffer
     private val outputFloatBuffer: FloatBuffer?
@@ -99,7 +103,7 @@ class YoloDetector(
     private var closed = false
 
     init {
-        require(inputSize > 0) { "inputSize must be > 0, got $inputSize" }
+        require(requestedInputSize >= 0) { "requestedInputSize must be >= 0, got $requestedInputSize" }
         require(confThreshold in 0f..1f) { "confThreshold must be in [0, 1], got $confThreshold" }
         require(iouThreshold in 0f..1f) { "iouThreshold must be in [0, 1], got $iouThreshold" }
         require(interpreter.inputTensorCount == 1 && interpreter.outputTensorCount == 1) {
@@ -110,12 +114,16 @@ class YoloDetector(
         val outputTensor = interpreter.getOutputTensor(0)
 
         val inShape = inputTensor.shape()
-        require(
-            inShape.size == 4 && inShape[0] == 1 &&
-                inShape[1] == inputSize && inShape[2] == inputSize && inShape[3] == 3,
-        ) {
-            "YOLO input tensor must be [1, $inputSize, $inputSize, 3], got ${inShape.contentToString()}"
+        require(inShape.size == 4 && inShape[0] == 1 && inShape[1] > 0 && inShape[1] == inShape[2] && inShape[3] == 3) {
+            "YOLO input tensor must be square [1, S, S, 3], got ${inShape.contentToString()}"
         }
+        val resolvedSize = inShape[1]
+        if (requestedInputSize > 0) {
+            require(resolvedSize == requestedInputSize) {
+                "YOLO input tensor must be [1, $requestedInputSize, $requestedInputSize, 3], got ${inShape.contentToString()}"
+            }
+        }
+        inputSize = resolvedSize
 
         val inDtype = inputTensor.dataType()
         val inElementBytes = when (inDtype) {
@@ -123,28 +131,32 @@ class YoloDetector(
             DataType.INT8, DataType.UINT8 -> 1
             else -> throw IllegalArgumentException("Unsupported YOLO input dtype: $inDtype")
         }
-        val inBuf = ByteBuffer.allocateDirect(inputSize * inputSize * 3 * inElementBytes)
+        val pixels = resolvedSize * resolvedSize
+        rgbaBytes = pixels * 4
+        rgbaScratch = ByteArray(rgbaBytes)
+        val inBuf = ByteBuffer.allocateDirect(pixels * 3 * inElementBytes)
             .order(ByteOrder.nativeOrder())
         inputBuffer = inBuf
         if (inDtype == DataType.FLOAT32) {
             inputFloatBuffer = inBuf.asFloatBuffer()
-            inputQuantMul = 0f
-            inputQuantAdd = 0f
-            inputQuantMin = 0
-            inputQuantMax = 0
+            inputFloatScratch = FloatArray(pixels * 3)
+            inputByteScratch = null
+            floatLut = FloatArray(256) { it * (1f / 255f) }
+            quantLut = null
         } else {
             inputFloatBuffer = null
+            inputFloatScratch = null
+            inputByteScratch = ByteArray(pixels * 3)
+            floatLut = null
             val qp = inputTensor.quantizationParams()
             val scale = qp.scale
             require(scale > 0f) { "YOLO quantized input tensor has invalid scale $scale" }
-            inputQuantMul = (1f / 255f) / scale
-            inputQuantAdd = qp.zeroPoint.toFloat()
-            if (inDtype == DataType.INT8) {
-                inputQuantMin = -128
-                inputQuantMax = 127
-            } else {
-                inputQuantMin = 0
-                inputQuantMax = 255
+            val mul = (1f / 255f) / scale
+            val add = qp.zeroPoint.toFloat()
+            val minQ = if (inDtype == DataType.INT8) -128 else 0
+            val maxQ = if (inDtype == DataType.INT8) 127 else 255
+            quantLut = ByteArray(256) { v ->
+                (v * mul + add).roundToInt().coerceIn(minQ, maxQ).toByte()
             }
         }
 
@@ -217,7 +229,6 @@ class YoloDetector(
         }
 
         scratch = YoloParseScratch(numBoxesLocal)
-        rgbaBytes = inputSize * inputSize * 4
     }
 
     /**
@@ -271,38 +282,43 @@ class YoloDetector(
     }
 
     private fun fillInput(rgbaProxy: ByteBuffer) {
-        val pixels = inputSize * inputSize
+        val prevPos = rgbaProxy.position()
+        rgbaProxy.position(0)
+        rgbaProxy.get(rgbaScratch, 0, rgbaBytes)
+        rgbaProxy.position(prevPos)
+
         val fb = inputFloatBuffer
         if (fb != null) {
-            fb.position(0)
-            val inv255 = 1f / 255f
+            val dst = inputFloatScratch!!
+            val lut = floatLut!!
             var src = 0
-            for (i in 0 until pixels) {
-                val r = (rgbaProxy.get(src).toInt() and 0xFF) * inv255
-                val g = (rgbaProxy.get(src + 1).toInt() and 0xFF) * inv255
-                val b = (rgbaProxy.get(src + 2).toInt() and 0xFF) * inv255
-                fb.put(r)
-                fb.put(g)
-                fb.put(b)
+            var out = 0
+            val limit = rgbaBytes
+            while (src < limit) {
+                dst[out] = lut[rgbaScratch[src].toInt() and 0xFF]
+                dst[out + 1] = lut[rgbaScratch[src + 1].toInt() and 0xFF]
+                dst[out + 2] = lut[rgbaScratch[src + 2].toInt() and 0xFF]
                 src += 4
+                out += 3
             }
+            fb.position(0)
+            fb.put(dst, 0, out)
             inputBuffer.clear()
         } else {
-            inputBuffer.position(0)
-            val mul = inputQuantMul
-            val add = inputQuantAdd
-            val minQ = inputQuantMin
-            val maxQ = inputQuantMax
+            val dst = inputByteScratch!!
+            val lut = quantLut!!
             var src = 0
-            for (i in 0 until pixels) {
-                val r = rgbaProxy.get(src).toInt() and 0xFF
-                val g = rgbaProxy.get(src + 1).toInt() and 0xFF
-                val b = rgbaProxy.get(src + 2).toInt() and 0xFF
-                inputBuffer.put((r * mul + add).roundToInt().coerceIn(minQ, maxQ).toByte())
-                inputBuffer.put((g * mul + add).roundToInt().coerceIn(minQ, maxQ).toByte())
-                inputBuffer.put((b * mul + add).roundToInt().coerceIn(minQ, maxQ).toByte())
+            var out = 0
+            val limit = rgbaBytes
+            while (src < limit) {
+                dst[out] = lut[rgbaScratch[src].toInt() and 0xFF]
+                dst[out + 1] = lut[rgbaScratch[src + 1].toInt() and 0xFF]
+                dst[out + 2] = lut[rgbaScratch[src + 2].toInt() and 0xFF]
                 src += 4
+                out += 3
             }
+            inputBuffer.position(0)
+            inputBuffer.put(dst, 0, out)
             inputBuffer.clear()
         }
     }
@@ -334,7 +350,8 @@ class YoloDetector(
     }
 
     companion object {
-        const val DEFAULT_INPUT_SIZE: Int = 480
+        const val AUTO_INPUT_SIZE: Int = 0
+        const val DEFAULT_INPUT_SIZE: Int = 320
         const val DEFAULT_CONF_THRESHOLD: Float = 0.35f
         const val DEFAULT_IOU_THRESHOLD: Float = 0.45f
 

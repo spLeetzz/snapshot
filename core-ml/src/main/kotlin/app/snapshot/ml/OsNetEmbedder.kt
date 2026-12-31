@@ -64,6 +64,16 @@ class OsNetEmbedder(
     private val outputQuantZeroPoint: Int
 
     private val interleavedRgbScratch: FloatArray
+    private val rgbaCropScratch: ByteArray = ByteArray(RGBA_CROP_BYTES)
+    private val rgbCropScratch: ByteArray = ByteArray(RGB_CROP_BYTES)
+    private val inputFloatScratch: FloatArray?
+    private val inputByteScratch: ByteArray?
+    private val rFloatLut: FloatArray?
+    private val gFloatLut: FloatArray?
+    private val bFloatLut: FloatArray?
+    private val rQuantLut: ByteArray?
+    private val gQuantLut: ByteArray?
+    private val bQuantLut: ByteArray?
     private var closed = false
 
     init {
@@ -102,6 +112,14 @@ class OsNetEmbedder(
             gAdd = -MEAN_G / STD_G
             bMul = 1f / (255f * STD_B)
             bAdd = -MEAN_B / STD_B
+            inputFloatScratch = FloatArray(RGB_CROP_BYTES)
+            inputByteScratch = null
+            rFloatLut = FloatArray(256) { it * rMul + rAdd }
+            gFloatLut = FloatArray(256) { it * gMul + gAdd }
+            bFloatLut = FloatArray(256) { it * bMul + bAdd }
+            rQuantLut = null
+            gQuantLut = null
+            bQuantLut = null
         } else {
             inputFloatBuffer = null
             val qp = inputTensor.quantizationParams()
@@ -121,6 +139,14 @@ class OsNetEmbedder(
             gAdd = (-MEAN_G / STD_G) / scale + zp
             bMul = (1f / (255f * STD_B)) / scale
             bAdd = (-MEAN_B / STD_B) / scale + zp
+            inputFloatScratch = null
+            inputByteScratch = ByteArray(RGB_CROP_BYTES)
+            rFloatLut = null
+            gFloatLut = null
+            bFloatLut = null
+            rQuantLut = ByteArray(256) { (it * rMul + rAdd).roundToInt().coerceIn(inputQuantMin, inputQuantMax).toByte() }
+            gQuantLut = ByteArray(256) { (it * gMul + gAdd).roundToInt().coerceIn(inputQuantMin, inputQuantMax).toByte() }
+            bQuantLut = ByteArray(256) { (it * bMul + bAdd).roundToInt().coerceIn(inputQuantMin, inputQuantMax).toByte() }
         }
 
         val outDtype = outputTensor.dataType()
@@ -304,69 +330,89 @@ class OsNetEmbedder(
     }
 
     private fun fillInputFromRgb(rgb: ByteBuffer) {
-        val pixels = INPUT_WIDTH * INPUT_HEIGHT
+        val prevPos = rgb.position()
+        rgb.position(0)
+        rgb.get(rgbCropScratch, 0, RGB_CROP_BYTES)
+        rgb.position(prevPos)
+
         val fb = inputFloatBuffer
         if (fb != null) {
-            fb.position(0)
-            var src = 0
-            for (i in 0 until pixels) {
-                val r = rgb.get(src).toInt() and 0xFF
-                val g = rgb.get(src + 1).toInt() and 0xFF
-                val b = rgb.get(src + 2).toInt() and 0xFF
-                fb.put(r * rMul + rAdd)
-                fb.put(g * gMul + gAdd)
-                fb.put(b * bMul + bAdd)
-                src += 3
+            val dst = inputFloatScratch!!
+            val rl = rFloatLut!!
+            val gl = gFloatLut!!
+            val bl = bFloatLut!!
+            var i = 0
+            val limit = RGB_CROP_BYTES
+            while (i < limit) {
+                dst[i] = rl[rgbCropScratch[i].toInt() and 0xFF]
+                dst[i + 1] = gl[rgbCropScratch[i + 1].toInt() and 0xFF]
+                dst[i + 2] = bl[rgbCropScratch[i + 2].toInt() and 0xFF]
+                i += 3
             }
+            fb.position(0)
+            fb.put(dst, 0, limit)
             inputBuffer.clear()
         } else {
-            inputBuffer.position(0)
-            val minQ = inputQuantMin
-            val maxQ = inputQuantMax
-            var src = 0
-            for (i in 0 until pixels) {
-                val r = rgb.get(src).toInt() and 0xFF
-                val g = rgb.get(src + 1).toInt() and 0xFF
-                val b = rgb.get(src + 2).toInt() and 0xFF
-                inputBuffer.put((r * rMul + rAdd).roundToInt().coerceIn(minQ, maxQ).toByte())
-                inputBuffer.put((g * gMul + gAdd).roundToInt().coerceIn(minQ, maxQ).toByte())
-                inputBuffer.put((b * bMul + bAdd).roundToInt().coerceIn(minQ, maxQ).toByte())
-                src += 3
+            val dst = inputByteScratch!!
+            val rl = rQuantLut!!
+            val gl = gQuantLut!!
+            val bl = bQuantLut!!
+            var i = 0
+            val limit = RGB_CROP_BYTES
+            while (i < limit) {
+                dst[i] = rl[rgbCropScratch[i].toInt() and 0xFF]
+                dst[i + 1] = gl[rgbCropScratch[i + 1].toInt() and 0xFF]
+                dst[i + 2] = bl[rgbCropScratch[i + 2].toInt() and 0xFF]
+                i += 3
             }
+            inputBuffer.position(0)
+            inputBuffer.put(dst, 0, limit)
             inputBuffer.clear()
         }
     }
 
     private fun fillInputFromRgba128x256(rgba: ByteBuffer) {
-        val pixels = INPUT_WIDTH * INPUT_HEIGHT
+        val prevPos = rgba.position()
+        rgba.position(0)
+        rgba.get(rgbaCropScratch, 0, RGBA_CROP_BYTES)
+        rgba.position(prevPos)
+
         val fb = inputFloatBuffer
         if (fb != null) {
-            fb.position(0)
+            val dst = inputFloatScratch!!
+            val rl = rFloatLut!!
+            val gl = gFloatLut!!
+            val bl = bFloatLut!!
             var src = 0
-            for (i in 0 until pixels) {
-                val r = rgba.get(src).toInt() and 0xFF
-                val g = rgba.get(src + 1).toInt() and 0xFF
-                val b = rgba.get(src + 2).toInt() and 0xFF
-                fb.put(r * rMul + rAdd)
-                fb.put(g * gMul + gAdd)
-                fb.put(b * bMul + bAdd)
+            var out = 0
+            val limit = RGBA_CROP_BYTES
+            while (src < limit) {
+                dst[out] = rl[rgbaCropScratch[src].toInt() and 0xFF]
+                dst[out + 1] = gl[rgbaCropScratch[src + 1].toInt() and 0xFF]
+                dst[out + 2] = bl[rgbaCropScratch[src + 2].toInt() and 0xFF]
                 src += 4
+                out += 3
             }
+            fb.position(0)
+            fb.put(dst, 0, out)
             inputBuffer.clear()
         } else {
-            inputBuffer.position(0)
-            val minQ = inputQuantMin
-            val maxQ = inputQuantMax
+            val dst = inputByteScratch!!
+            val rl = rQuantLut!!
+            val gl = gQuantLut!!
+            val bl = bQuantLut!!
             var src = 0
-            for (i in 0 until pixels) {
-                val r = rgba.get(src).toInt() and 0xFF
-                val g = rgba.get(src + 1).toInt() and 0xFF
-                val b = rgba.get(src + 2).toInt() and 0xFF
-                inputBuffer.put((r * rMul + rAdd).roundToInt().coerceIn(minQ, maxQ).toByte())
-                inputBuffer.put((g * gMul + gAdd).roundToInt().coerceIn(minQ, maxQ).toByte())
-                inputBuffer.put((b * bMul + bAdd).roundToInt().coerceIn(minQ, maxQ).toByte())
+            var out = 0
+            val limit = RGBA_CROP_BYTES
+            while (src < limit) {
+                dst[out] = rl[rgbaCropScratch[src].toInt() and 0xFF]
+                dst[out + 1] = gl[rgbaCropScratch[src + 1].toInt() and 0xFF]
+                dst[out + 2] = bl[rgbaCropScratch[src + 2].toInt() and 0xFF]
                 src += 4
+                out += 3
             }
+            inputBuffer.position(0)
+            inputBuffer.put(dst, 0, out)
             inputBuffer.clear()
         }
     }
@@ -467,7 +513,14 @@ class OsNetEmbedder(
         /** Minimum microsecond spacing between periodic re-embeddings of a track. */
         const val EMBED_INTERVAL_US: Long = 150_000L
 
+        /** Smart cruise cadence when a track is solo/unambiguous (1.0 s). */
+        const val SMART_SOLO_INTERVAL_US: Long = 1_000_000L
+
+        /** Smart cadence when multiple subjects are present in the frame (400 ms). */
+        const val SMART_CROWD_INTERVAL_US: Long = 400_000L
+
         private const val EARLY_EMBED_APPEARANCES: Int = 3
+        private const val EARLY_SMART_APPEARANCES: Int = 2
         private const val RGB_CROP_BYTES: Int = INPUT_WIDTH * INPUT_HEIGHT * 3
         private const val RGBA_CROP_BYTES: Int = INPUT_WIDTH * INPUT_HEIGHT * 4
 
@@ -535,6 +588,24 @@ class OsNetEmbedder(
             if (embedCount < EARLY_EMBED_APPEARANCES) return true
             if (lastEmbedPtsUs == null) return true
             return ptsUs - lastEmbedPtsUs >= EMBED_INTERVAL_US
+        }
+
+        /**
+         * Adaptive Re-ID cadence: embeds the first 2 appearances of a track immediately so
+         * the gallery forms rapidly, then refreshes every 400 ms in multi-subject scenes and
+         * every 1.0 s when a single subject is tracked without competitors.
+         */
+        fun shouldEmbedSmart(
+            trackId: Int,
+            ptsUs: PtsUs,
+            lastEmbedPtsUs: Long?,
+            embedCount: Int,
+            hasCompetingTracks: Boolean,
+        ): Boolean {
+            if (embedCount < EARLY_SMART_APPEARANCES) return true
+            if (lastEmbedPtsUs == null) return true
+            val interval = if (hasCompetingTracks) SMART_CROWD_INTERVAL_US else SMART_SOLO_INTERVAL_US
+            return ptsUs - lastEmbedPtsUs >= interval
         }
     }
 }

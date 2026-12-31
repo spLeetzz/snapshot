@@ -12,9 +12,13 @@ import app.snapshot.model.EdlPlan
  */
 @UnstableApi
 class SnapshotGlEffect(
-    val edlPlan: EdlPlan,
+    val edlProvider: () -> EdlPlan,
     val useSourcePts: Boolean = false,
 ) : GlEffect {
+    constructor(edlPlan: EdlPlan, useSourcePts: Boolean = false) : this({ edlPlan }, useSourcePts)
+
+    val edlPlan: EdlPlan get() = edlProvider()
+
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
-        SnapshotGlShaderProgram(context, useHdr, edlPlan, useSourcePts)
+        SnapshotGlShaderProgram(context, useHdr, edlProvider, useSourcePts)
 }

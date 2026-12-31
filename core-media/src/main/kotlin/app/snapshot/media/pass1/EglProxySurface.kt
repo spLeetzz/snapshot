@@ -37,6 +37,7 @@ class EglProxySurface(
     private val uprightWidth: Int,
     private val uprightHeight: Int,
     rotationDegrees: Int = 0,
+    val proxySize: Int = PROXY_SIZE,
 ) : AutoCloseable {
 
     private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -68,7 +69,7 @@ class EglProxySurface(
     private var frameAvailable = false
 
     private val proxyBuffer: ByteBuffer =
-        ByteBuffer.allocateDirect(PROXY_SIZE * PROXY_SIZE * 4).order(ByteOrder.nativeOrder())
+        ByteBuffer.allocateDirect(proxySize * proxySize * 4).order(ByteOrder.nativeOrder())
     private val reidBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(REID_CROP_WIDTH * REID_CROP_HEIGHT * 4).order(ByteOrder.nativeOrder())
     private val quadPositions: FloatBuffer = createFloatBuffer(QUAD_POSITIONS)
@@ -86,15 +87,15 @@ class EglProxySurface(
 
     /** Exact float letterbox scale matching YoloDetector.LetterboxTransform.compute. */
     val letterboxScale: Float = min(
-        PROXY_SIZE.toFloat() / uprightWidth.toFloat(),
-        PROXY_SIZE.toFloat() / uprightHeight.toFloat(),
+        proxySize.toFloat() / uprightWidth.toFloat(),
+        proxySize.toFloat() / uprightHeight.toFloat(),
     )
 
     /** Exact float horizontal letterbox pad in proxy pixels. */
-    val letterboxPadX: Float = (PROXY_SIZE - uprightWidth * letterboxScale) / 2f
+    val letterboxPadX: Float = (proxySize - uprightWidth * letterboxScale) / 2f
 
     /** Exact float vertical letterbox pad in proxy pixels. */
-    val letterboxPadY: Float = (PROXY_SIZE - uprightHeight * letterboxScale) / 2f
+    val letterboxPadY: Float = (proxySize - uprightHeight * letterboxScale) / 2f
 
     val inputSurface: Surface
         get() = inputSurfaceInternal ?: throw IllegalStateException("EglProxySurface is closed")
@@ -102,6 +103,7 @@ class EglProxySurface(
     init {
         require(uprightWidth > 0) { "uprightWidth must be > 0, got $uprightWidth" }
         require(uprightHeight > 0) { "uprightHeight must be > 0, got $uprightHeight" }
+        require(proxySize > 0) { "proxySize must be > 0, got $proxySize" }
         proxyViewportW = max(1, (uprightWidth * letterboxScale).roundToInt())
         proxyViewportH = max(1, (uprightHeight * letterboxScale).roundToInt())
         proxyViewportX = letterboxPadX.roundToInt()
@@ -144,7 +146,7 @@ class EglProxySurface(
         checkOpen()
         withEglCurrent {
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, proxyFbo)
-            GLES20.glViewport(0, 0, PROXY_SIZE, PROXY_SIZE)
+            GLES20.glViewport(0, 0, proxySize, proxySize)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             GLES20.glViewport(proxyViewportX, proxyViewportY, proxyViewportW, proxyViewportH)
@@ -153,8 +155,8 @@ class EglProxySurface(
             GLES20.glReadPixels(
                 0,
                 0,
-                PROXY_SIZE,
-                PROXY_SIZE,
+                proxySize,
+                proxySize,
                 GLES20.GL_RGBA,
                 GLES20.GL_UNSIGNED_BYTE,
                 proxyBuffer,
@@ -437,7 +439,7 @@ class EglProxySurface(
     }
 
     private fun setupFramebuffers() {
-        proxyTextureId = createColorTexture(PROXY_SIZE, PROXY_SIZE)
+        proxyTextureId = createColorTexture(proxySize, proxySize)
         proxyFbo = createFramebuffer(proxyTextureId)
         reidTextureId = createColorTexture(REID_CROP_WIDTH, REID_CROP_HEIGHT)
         reidFbo = createFramebuffer(reidTextureId)
@@ -620,7 +622,7 @@ class EglProxySurface(
     }
 
     companion object {
-        const val PROXY_SIZE = 480
+        const val PROXY_SIZE = 320
         const val REID_CROP_WIDTH = 128
         const val REID_CROP_HEIGHT = 256
 

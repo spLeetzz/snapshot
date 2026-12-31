@@ -2,6 +2,9 @@
 <resources>
     <string name="app_name">Snapshot</string>
     <string name="back">Back</string>
+    <string name="undo">Undo</string>
+    <string name="redo">Redo</string>
+    <string name="view_queue">View queue</string>
     <string name="queue">Queue</string>
     <string name="queue_title">Export queue</string>
     <string name="queue_active">%1$d active</string>
@@ -44,13 +47,16 @@
     <string name="prefer_hevc">Prefer HEVC</string>
     <string name="prefer_hevc_desc">Smaller files when the hardware encoder supports H.265</string>
     <string name="export_clip">Export clip</string>
-    <string name="export_queued">Export queued — pick another clip</string>
+    <string name="export_queued">Export queued in background</string>
     <string name="export_queue_failed">Could not queue export</string>
     <string name="tap_target_hint">Tap your subject on the video to lock onto it, or drag a box for anything else</string>
     <string name="target_locked">Target locked</string>
     <string name="target_redact">Redacting target</string>
     <string name="anchor_count">%1$d anchor</string>
+    <string name="anchor_count_many">%1$d anchors</string>
+    <string name="remove_anchor">Remove anchor</string>
     <string name="clear">Clear</string>
+    <string name="player_error">Playback interrupted: %1$s</string>
     <string name="analyzing_clip">Analyzing clip…</string>
     <string name="analysis_unavailable">Preview analysis is unavailable until the processing pipeline is connected.</string>
     <string name="analysis_failed">Couldn\'t analyze this clip: %1$s</string>

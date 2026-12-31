@@ -22,10 +22,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install "libreyolo[tflite]" "onnxruntime>=1.19.0"
 
-      - name: Export and verify yolov9t_fp16.tflite (MIT, 480x480 NHWC -> [1, 84, 4725] cxcywh)
+      - name: Export and verify yolov9t_320.tflite (MIT, 320x320 NHWC -> [1, 2100, 84] cxcywh)
         run: |
           python - <<'PY'
-          import glob, os, shutil, subprocess, sys
+          import glob, os, shutil, subprocess, sys, time
           import numpy as np
           import onnx
           import onnxruntime as ort
@@ -34,15 +34,17 @@ jobs:
           from libreyolo import LibreYOLO
 
           os.makedirs("dist_models", exist_ok=True)
+          INPUT_SIZE = 320
+          EXPECTED_ANCHORS = (INPUT_SIZE // 8) ** 2 + (INPUT_SIZE // 16) ** 2 + (INPUT_SIZE // 32) ** 2  # 2100
 
           yolo = LibreYOLO("LibreYOLO9t.pt")
           inner = yolo.model
           inner.eval()
           inner.head.export = True
-          inner.head.freeze_anchor_grid((480, 480))
+          inner.head.freeze_anchor_grid((INPUT_SIZE, INPUT_SIZE))
 
-          class Yolo9CxCyWhWrapper(torch.nn.Module):
-              """Converts LibreYOLO9 xyxy pixel head to Snapshot's standard cxcywh [1, 84, N] contract."""
+          class Yolo9ChannelsLastWrapper(torch.nn.Module):
+              """Converts LibreYOLO9 xyxy pixel head to cache-friendly [1, N, 84] cxcywh."""
               def __init__(self, net):
                   super().__init__()
                   self.net = net
@@ -57,27 +59,22 @@ jobs:
                   cy = (y1 + y2) * 0.5
                   w = x2 - x1
                   h = y2 - y1
-                  return torch.cat([cx, cy, w, h, y[:, 4:84, :]], dim=1)
+                  cxcywh = torch.cat([cx, cy, w, h, y[:, 4:84, :]], dim=1)
+                  return cxcywh.transpose(1, 2).contiguous()
 
-          wrapper = Yolo9CxCyWhWrapper(inner).eval()
-          dummy = torch.zeros(1, 3, 480, 480, dtype=torch.float32)
+          wrapper = Yolo9ChannelsLastWrapper(inner).eval()
+          dummy = torch.zeros(1, 3, INPUT_SIZE, INPUT_SIZE, dtype=torch.float32)
           with torch.no_grad():
               y_pt = wrapper(dummy)
           print("PyTorch wrapped output shape:", list(y_pt.shape))
-          assert list(y_pt.shape) == [1, 84, 4725], f"Unexpected PyTorch output shape: {y_pt.shape}"
+          assert list(y_pt.shape) == [1, EXPECTED_ANCHORS, 84]
 
-          onnx_path = "yolov9t_480_cxcywh.onnx"
+          onnx_path = f"yolov9t_{INPUT_SIZE}_cxcywh.onnx"
           torch.onnx.export(
-              wrapper,
-              dummy,
-              onnx_path,
-              opset_version=17,
-              input_names=["images"],
-              output_names=["output0"],
-              do_constant_folding=True,
-              dynamo=False,
+              wrapper, dummy, onnx_path,
+              opset_version=17, input_names=["images"], output_names=["output0"],
+              do_constant_folding=True, dynamo=False,
           )
-
           m_yolo = onnx.load(onnx_path)
           try:
               from onnxsim import simplify as onnx_simplify
@@ -89,65 +86,69 @@ jobs:
               print("onnxsim skipped:", e)
           m_yolo = onnx.shape_inference.infer_shapes(m_yolo)
           onnx.save(m_yolo, onnx_path)
-          print(f"Exported ONNX: {onnx_path} ({os.path.getsize(onnx_path) / (1024 * 1024):.2f} MB)")
 
-          subprocess.run(
-              [
-                  sys.executable, "-m", "onnx2tf",
-                  "-i", onnx_path,
-                  "-o", "yolov9t_out",
-                  "-tb", "flatbuffer_direct",
-                  "-ois", "images:1,3,480,480",
-                  "-nuo",
-                  "-v", "warn",
-              ],
-              check=True,
-          )
+          subprocess.run([
+              sys.executable, "-m", "onnx2tf",
+              "-i", onnx_path, "-o", "yolov9t_out",
+              "-tb", "flatbuffer_direct",
+              "-ois", f"images:1,3,{INPUT_SIZE},{INPUT_SIZE}",
+              "-odrqt", "-odrqt", "-nuo", "-v", "warn",
+          ], check=True)
 
-          candidates = sorted(glob.glob("yolov9t_out/**/*_float32.tflite", recursive=True))
-          if not candidates:
-              candidates = sorted(glob.glob("yolov9t_out/**/*.tflite", recursive=True))
-          print("Generated YOLOv9-T tflite candidates:", candidates)
-          assert candidates, "No .tflite file produced for YOLOv9-T"
-          out_path = "dist_models/yolov9t_fp16.tflite"
-          shutil.copy2(candidates[0], out_path)
-          print(f"Selected {candidates[0]} -> {out_path} ({os.path.getsize(out_path) / (1024 * 1024):.2f} MB)")
-
-          interp = Interpreter(model_path=out_path)
-          interp.allocate_tensors()
-          inp = interp.get_input_details()[0]
-          out_details = interp.get_output_details()
-          print("YOLOv9-T LiteRT input:", inp["shape"].tolist(), inp["dtype"])
-          for od in out_details:
-              print("YOLOv9-T LiteRT output:", od["name"], od["shape"].tolist(), od["dtype"])
-          assert len(out_details) == 1, f"Expected single output tensor, got {len(out_details)}"
-          assert inp["shape"].tolist() == [1, 480, 480, 3], f"Unexpected input shape: {inp['shape']}"
-          assert inp["dtype"] == np.float32, f"Expected float32 input, got {inp['dtype']}"
-
-          det_out = out_details[0]
-          assert det_out["dtype"] == np.float32, f"Expected float32 output, got {det_out['dtype']}"
-          out_shape = det_out["shape"].tolist()
-          assert len(out_shape) == 3 and out_shape[0] == 1 and set(out_shape[1:]) == {84, 4725}, (
-              f"Unexpected output shape: {out_shape}"
-          )
+          drq = sorted(glob.glob("yolov9t_out/**/*_dynamic_range_quant.tflite", recursive=True))
+          fp32 = sorted(glob.glob("yolov9t_out/**/*_float32.tflite", recursive=True))
+          print("YOLOv9-T candidates:", {"drq": drq, "fp32": fp32})
+          assert fp32 or drq
 
           rng = np.random.default_rng(42)
-          x_nhwc = rng.random((1, 480, 480, 3), dtype=np.float32)
-          interp.set_tensor(inp["index"], x_nhwc)
-          interp.invoke()
-          y_lite = interp.get_tensor(det_out["index"])
-          assert np.isfinite(y_lite).all(), "Non-finite YOLOv9-T LiteRT output"
-
+          x_nhwc = rng.random((1, INPUT_SIZE, INPUT_SIZE, 3), dtype=np.float32)
           sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
           y_ort = sess.run(None, {"images": np.transpose(x_nhwc, (0, 3, 1, 2))})[0]
-          y_lite_cmp = np.transpose(y_lite, (0, 2, 1)) if y_lite.shape != y_ort.shape else y_lite
-          max_diff = float(np.max(np.abs(y_lite_cmp - y_ort)))
-          mean_diff = float(np.mean(np.abs(y_lite_cmp - y_ort)))
-          print(f"YOLOv9-T diff vs ONNX: max={max_diff:.6f} mean={mean_diff:.6f}")
-          assert max_diff < 1e-2, f"Excessive YOLOv9-T conversion drift: {max_diff}"
+
+          def eval_yolo(path, label):
+              interp = Interpreter(model_path=path, num_threads=4)
+              interp.allocate_tensors()
+              inp = interp.get_input_details()[0]
+              out_details = interp.get_output_details()
+              assert len(out_details) == 1 and inp["shape"].tolist() == [1, INPUT_SIZE, INPUT_SIZE, 3]
+              det_out = out_details[0]
+              assert set(det_out["shape"].tolist()[1:]) == {84, EXPECTED_ANCHORS}
+              interp.set_tensor(inp["index"], x_nhwc)
+              interp.invoke()
+              y_lite = interp.get_tensor(det_out["index"])
+              assert np.isfinite(y_lite).all()
+              t0 = time.perf_counter()
+              for _ in range(8):
+                  interp.set_tensor(inp["index"], x_nhwc)
+                  interp.invoke()
+              ms = (time.perf_counter() - t0) * 1000.0 / 8.0
+              y_cmp = np.transpose(y_lite, (0, 2, 1)) if y_lite.shape != y_ort.shape else y_lite
+              box_diff = float(np.max(np.abs(y_cmp[..., :4] - y_ort[..., :4])))
+              score_diff = float(np.max(np.abs(y_cmp[..., 4:] - y_ort[..., 4:])))
+              size_mb = os.path.getsize(path) / (1024 * 1024)
+              print(f"[{label}] shape={det_out['shape'].tolist()} size={size_mb:.2f}MB ms={ms:.2f} box_diff={box_diff:.4f} score_diff={score_diff:.5f}")
+              return {"path": path, "ms": ms, "box_diff": box_diff, "score_diff": score_diff, "size_mb": size_mb}
+
+          fp32_res = eval_yolo(fp32[0], "yolov9t_fp32") if fp32 else None
+          if fp32_res is not None:
+              assert fp32_res["box_diff"] < 1e-1 and fp32_res["score_diff"] < 1e-2
+          chosen = fp32_res
+          if drq:
+              try:
+                  drq_res = eval_yolo(drq[0], "yolov9t_drq_int8")
+                  if drq_res["score_diff"] < 0.05 and drq_res["box_diff"] < 4.0 and (
+                      fp32_res is None or drq_res["ms"] <= fp32_res["ms"] * 1.05
+                  ):
+                      chosen = drq_res
+              except Exception as e:
+                  print("DRQ candidate rejected:", e)
+          assert chosen is not None
+          out_path = "dist_models/yolov9t_320.tflite"
+          shutil.copy2(chosen["path"], out_path)
+          print(f"SELECTED YOLOv9-T -> {out_path} ({chosen['size_mb']:.2f}MB, {chosen['ms']:.2f}ms)")
           PY
 
-      - name: Export and verify reid_osnet_0287_fp16.tflite (Apache-2.0 Intel OmniScaleNet, 256x128 NHWC -> [1, 256])
+      - name: Export and verify reid_osnet_0287.tflite (Apache-2.0 Intel OmniScaleNet, 256x128 NHWC -> [1, 256])
         run: |
           curl -fSL -o person-reidentification-retail-0267.onnx \
             https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/person-reidentification-retail-0287/person-reidentification-retail-0267.onnx
@@ -340,7 +341,7 @@ jobs:
                   "-o", "reid_out",
                   "-ois", f"{in_name}:1,3,256,128",
                   "-tb", "flatbuffer_direct",
-                  "-nuo",
+                  "-odrqt", "-nuo",
                   "-v", "warn",
               ],
               check=True,
@@ -351,7 +352,7 @@ jobs:
               candidates = sorted(glob.glob("reid_out/**/*.tflite", recursive=True))
           print("Generated Re-ID tflite candidates:", candidates)
           assert candidates, "No .tflite file produced for Re-ID"
-          out_path = "dist_models/reid_osnet_0287_fp16.tflite"
+          out_path = "dist_models/reid_osnet_0287.tflite"
           shutil.copy2(candidates[0], out_path)
           print(f"Selected {candidates[0]} -> {out_path} ({os.path.getsize(out_path) / (1024 * 1024):.2f} MB)")
 

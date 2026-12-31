@@ -28,12 +28,24 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
-        val mimeType = intent.type
-        if (mimeType == null || !mimeType.startsWith("video/")) return
-        val uri: Uri? = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+        if (intent == null) return
+        val uri: Uri? = when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val mimeType = intent.type
+                if (mimeType != null && mimeType.startsWith("video/")) {
+                    IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    null
+                }
+            }
+            Intent.ACTION_VIEW -> {
+                val mimeType = intent.type
+                if (mimeType == null || mimeType.startsWith("video/")) intent.data else null
+            }
+            else -> null
+        }
         if (uri != null) {
-            viewModel.onSharedVideo(uri)
+            runCatching { viewModel.onSharedVideo(uri) }
         }
     }
 }

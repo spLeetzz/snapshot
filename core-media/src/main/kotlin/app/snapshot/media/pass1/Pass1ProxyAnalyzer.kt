@@ -5,6 +5,8 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.os.Build
+import android.os.SystemClock
+import android.util.Log
 import app.snapshot.media.io.VideoMetadataProber
 import app.snapshot.model.BoxPx
 import app.snapshot.model.Detection
@@ -23,6 +25,8 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.max
 
 /**
  * Bridge between Pass 1 and the LiteRT models in :core-ml.
@@ -54,6 +58,8 @@ interface FrameMlEngine : AutoCloseable {
  */
 class Pass1StridePolicy(
     thermalStrideMultiplier: Float = 1.0f,
+    private val baseStepUs: Long = BASE_STEP_US,
+    private val boostStepUs: Long = baseStepUs,
 ) {
     @Volatile
     private var multiplier: Float = sanitizeMultiplier(thermalStrideMultiplier)
@@ -64,9 +70,20 @@ class Pass1StridePolicy(
             multiplier = sanitizeMultiplier(value)
         }
 
-    val minStepUs: Long get() = (BASE_STEP_US * multiplier).toLong()
+    @Volatile
+    private var boostFramesRemaining: Int = 0
+
+    val isMotionBoosted: Boolean get() = boostFramesRemaining > 0 && boostStepUs < baseStepUs
+
+    val minStepUs: Long
+        get() {
+            val activeBase = if (boostFramesRemaining > 0) boostStepUs else baseStepUs
+            return (activeBase * multiplier).toLong()
+        }
 
     private var lastProcessedPtsUs: PtsUs = Timebase.UNSET_PTS
+    private var prevDetCount: Int = -1
+    private var prevCentersByTrack = HashMap<Int, Float>()
 
     fun shouldProcess(ptsUs: PtsUs): Boolean {
         if (ptsUs <= lastProcessedPtsUs) return false
@@ -77,12 +94,59 @@ class Pass1StridePolicy(
         return true
     }
 
-    fun reset() {
-        lastProcessedPtsUs = Timebase.UNSET_PTS
+    /**
+     * Feeds back frame detections so steady solo clips cruise at [baseStepUs] (~10 FPS) while
+     * fast motion, subject entry/exit, or multi-subject interaction temporarily boost to
+     * [boostStepUs] (~20 FPS).
+     */
+    fun observeDetections(detections: List<Detection>, srcW: Int, srcH: Int) {
+        if (boostStepUs >= baseStepUs) return
+        val diag = max(srcW, srcH).coerceAtLeast(1).toFloat()
+        var triggered = detections.size > 1 ||
+            (prevDetCount > 0 && detections.isEmpty()) ||
+            (prevDetCount == 0 && detections.isNotEmpty())
+        if (!triggered && prevCentersByTrack.isNotEmpty()) {
+            for (det in detections) {
+                val prev = prevCentersByTrack[det.trackId] ?: continue
+                val cur = det.box.cx + det.box.cy
+                if (abs(cur - prev) / diag >= MOTION_BOOST_THRESHOLD) {
+                    triggered = true
+                    break
+                }
+            }
+        }
+        prevDetCount = detections.size
+        prevCentersByTrack.clear()
+        for (det in detections) {
+            prevCentersByTrack[det.trackId] = det.box.cx + det.box.cy
+        }
+        if (triggered) {
+            boostFramesRemaining = BOOST_HOLD_FRAMES
+        } else if (boostFramesRemaining > 0) {
+            boostFramesRemaining--
+        }
     }
 
-    private companion object {
+    fun reset() {
+        lastProcessedPtsUs = Timebase.UNSET_PTS
+        boostFramesRemaining = 0
+        prevDetCount = -1
+        prevCentersByTrack.clear()
+    }
+
+    companion object {
         const val BASE_STEP_US = 33_000L
+        const val ADAPTIVE_CRUISE_STEP_US = 95_000L
+        const val ADAPTIVE_BOOST_STEP_US = 48_000L
+        private const val MOTION_BOOST_THRESHOLD = 0.045f
+        private const val BOOST_HOLD_FRAMES = 3
+
+        fun adaptive(thermalStrideMultiplier: Float = 1.0f): Pass1StridePolicy =
+            Pass1StridePolicy(
+                thermalStrideMultiplier = thermalStrideMultiplier,
+                baseStepUs = ADAPTIVE_CRUISE_STEP_US,
+                boostStepUs = ADAPTIVE_BOOST_STEP_US,
+            )
 
         fun sanitizeMultiplier(value: Float): Float =
             if (value.isNaN() || value < 1f) 1f else value
@@ -98,7 +162,7 @@ class Pass1StridePolicy(
 class Pass1ProxyAnalyzer(
     private val context: Context,
     private val mlEngineFactory: () -> FrameMlEngine,
-    val stridePolicy: Pass1StridePolicy = Pass1StridePolicy(),
+    val stridePolicy: Pass1StridePolicy = Pass1StridePolicy.adaptive(),
 ) : ProxyAnalyzer {
 
     override suspend fun analyze(
@@ -146,6 +210,7 @@ class Pass1ProxyAnalyzer(
                 uprightWidth = metadata.uprightWidth,
                 uprightHeight = metadata.uprightHeight,
                 rotationDegrees = metadata.rotationDegrees,
+                proxySize = engine.inputSize,
             )
             eglSurface = egl
 
@@ -172,7 +237,7 @@ class Pass1ProxyAnalyzer(
                     MediaFormat.COLOR_TRANSFER_SDR_VIDEO,
                 )
             }
-            codec.configure(format, egl.inputSurface, null, 0)
+            configureForOfflineDecode(codec, format, egl.inputSurface)
             codec.start()
 
             stridePolicy.reset()
@@ -254,30 +319,34 @@ class Pass1ProxyAnalyzer(
         var stallLoops = 0
         val bufferInfo = MediaCodec.BufferInfo()
         val durationUs = metadata.durationUs
+        val startWallMs = SystemClock.elapsedRealtime()
+        var analyzedFrames = 0
+        var decodedFrames = 0
 
         while (!outputDone) {
             currentCoroutineContext().ensureActive()
-            if (!inputDone) {
-                val inIndex = codec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
-                if (inIndex >= 0) {
-                    val inputBuffer = codec.getInputBuffer(inIndex)
-                        ?: throw IllegalStateException("MediaCodec returned a null input buffer")
-                    val sampleSize = extractor.readSampleData(inputBuffer, 0)
-                    if (sampleSize < 0) {
-                        codec.queueInputBuffer(
-                            inIndex,
-                            0,
-                            0,
-                            0L,
-                            MediaCodec.BUFFER_FLAG_END_OF_STREAM,
-                        )
-                        inputDone = true
-                    } else {
-                        val sampleTimeUs = extractor.sampleTime
-                        codec.queueInputBuffer(inIndex, 0, sampleSize, sampleTimeUs, 0)
-                        extractor.advance()
-                    }
+            var queuedInputs = 0
+            while (!inputDone && queuedInputs < MAX_INPUT_BATCH) {
+                val inIndex = codec.dequeueInputBuffer(if (queuedInputs == 0) INPUT_DEQUEUE_US else 0L)
+                if (inIndex < 0) break
+                val inputBuffer = codec.getInputBuffer(inIndex)
+                    ?: throw IllegalStateException("MediaCodec returned a null input buffer")
+                val sampleSize = extractor.readSampleData(inputBuffer, 0)
+                if (sampleSize < 0) {
+                    codec.queueInputBuffer(
+                        inIndex,
+                        0,
+                        0,
+                        0L,
+                        MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                    )
+                    inputDone = true
+                } else {
+                    val sampleTimeUs = extractor.sampleTime
+                    codec.queueInputBuffer(inIndex, 0, sampleSize, sampleTimeUs, 0)
+                    extractor.advance()
                 }
+                queuedInputs++
             }
 
             val outIndex = codec.dequeueOutputBuffer(bufferInfo, DEQUEUE_TIMEOUT_US)
@@ -289,6 +358,7 @@ class Pass1ProxyAnalyzer(
                     val isCodecConfig = flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
                     val ptsUs = bufferInfo.presentationTimeUs
                     val isFrame = !isCodecConfig && (!endOfStream || bufferInfo.size > 0)
+                    if (isFrame) decodedFrames++
                     if (isFrame && stridePolicy.shouldProcess(ptsUs)) {
                         codec.releaseOutputBuffer(outIndex, true)
                         if (!egl.awaitFrame()) {
@@ -305,6 +375,12 @@ class Pass1ProxyAnalyzer(
                             confThresh = config.detectionConfThreshold,
                             cropExtractor = { box -> egl.renderReidCrop(box) },
                         )
+                        stridePolicy.observeDetections(
+                            detections = detections,
+                            srcW = metadata.uprightWidth,
+                            srcH = metadata.uprightHeight,
+                        )
+                        analyzedFrames++
                         if (ptsUs > lastWrittenPtsUs) {
                             writer.writeFrame(FrameDetections(ptsUs, detections))
                             lastWrittenPtsUs = ptsUs
@@ -330,10 +406,41 @@ class Pass1ProxyAnalyzer(
                 }
             }
         }
+        val elapsedMs = (SystemClock.elapsedRealtime() - startWallMs).coerceAtLeast(1L)
+        val rtFactor = if (durationUs > 0L) (durationUs / 1000.0) / elapsedMs.toDouble() else 0.0
+        Log.i(
+            TAG,
+            "Pass 1 complete: analyzed=$analyzedFrames/$decodedFrames frames, " +
+                "proxy=${engine.inputSize}px, wall=${elapsedMs}ms (${String.format(java.util.Locale.US, "%.2fx", rtFactor)} RT)",
+        )
+    }
+
+    private fun configureForOfflineDecode(
+        codec: MediaCodec,
+        format: MediaFormat,
+        surface: android.view.Surface,
+    ) {
+        format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+        format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+        try {
+            codec.configure(format, surface, null, 0)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Codec rejected max KEY_OPERATING_RATE; retrying with 120 fps hint", t)
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
+            try {
+                codec.configure(format, surface, null, 0)
+            } catch (_: Throwable) {
+                format.setInteger(MediaFormat.KEY_OPERATING_RATE, 30)
+                codec.configure(format, surface, null, 0)
+            }
+        }
     }
 
     private companion object {
-        const val DEQUEUE_TIMEOUT_US = 10_000L
+        const val TAG = "Pass1ProxyAnalyzer"
+        const val INPUT_DEQUEUE_US = 2_000L
+        const val DEQUEUE_TIMEOUT_US = 5_000L
+        const val MAX_INPUT_BATCH = 4
         const val MAX_STALL_LOOPS = 500
 
         fun findVideoTrackIndex(extractor: MediaExtractor): Int {

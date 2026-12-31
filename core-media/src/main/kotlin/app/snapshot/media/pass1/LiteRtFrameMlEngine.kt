@@ -45,7 +45,7 @@ class LiteRtFrameMlEngine(
             createdDetector = YoloDetector(
                 modelStore = modelStore,
                 assetName = yoloAssetName,
-                inputSize = EglProxySurface.PROXY_SIZE,
+                requestedInputSize = YoloDetector.AUTO_INPUT_SIZE,
                 preferGpu = preferGpu,
             )
             createdEmbedder = if (modelStore.isModelAvailable(osnetAssetName)) {
@@ -92,14 +92,16 @@ class LiteRtFrameMlEngine(
         val activeEmbedder = embedder ?: return tracked
 
         val enriched = ArrayList<Detection>(tracked.size)
+        val hasCompetingTracks = tracked.size > 1
         for (det in tracked) {
             val count = embedCountByTrack[det.trackId] ?: 0
             val lastPts = lastEmbedPtsByTrack[det.trackId]
-            val shouldRun = OsNetEmbedder.shouldEmbed(
+            val shouldRun = OsNetEmbedder.shouldEmbedSmart(
                 trackId = det.trackId,
                 ptsUs = ptsUs,
                 lastEmbedPtsUs = lastPts,
                 embedCount = count,
+                hasCompetingTracks = hasCompetingTracks,
             )
             val triplet = if (shouldRun) {
                 extractTriplet(activeEmbedder, det.box, srcW, srcH, cropExtractor)

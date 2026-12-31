@@ -4,13 +4,13 @@ Snapshot uses exclusively permissive, commercially distributable open-source mod
 
 ---
 
-## 1. Object Detector — YOLOv9-T (`yolov9t_fp16.tflite`)
+## 1. Object Detector — YOLOv9-T (`yolov9t_320.tflite`)
 
 * **Upstream Architecture & Weights:** [MultimediaTechLab/YOLO](https://github.com/MultimediaTechLab/YOLO) (`v9-t`) via [LibreYOLO](https://github.com/LibreYOLO/libreyolo) (`LibreYOLO9t.pt`)
 * **License:** MIT License
 * **Copyright:** Copyright (c) 2024 Kin-Yiu, Wong and Hao-Tang, Tsui; LibreYOLO Contributors
 * **Commercial Use:** Permitted (closed-source redistribution and commercial sale allowed with copyright notice).
-* **Export Contract:** Input `[1, 480, 480, 3]` FLOAT32 RGB `[0..1]` NHWC; Output `[1, 84, 4725]` FLOAT32 (`cx, cy, w, h` in input pixels + 80 sigmoid COCO class scores).
+* **Export Contract:** Input `[1, 320, 320, 3]` FLOAT32 RGB `[0..1]` NHWC; Output `[1, 2100, 84]` FLOAT32 channels-last (`cx, cy, w, h` in input pixels + 80 sigmoid COCO class scores).
 
 ```text
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -34,7 +34,7 @@ SOFTWARE.
 
 ---
 
-## 2. Re-Identification Embedder — Intel OmniScaleNet (`reid_osnet_0287_fp16.tflite`)
+## 2. Re-Identification Embedder — Intel OmniScaleNet (`reid_osnet_0287.tflite`)
 
 * **Upstream Model:** [OpenVINO Open Model Zoo — `person-reidentification-retail-0287`](https://github.com/openvinotoolkit/open_model_zoo/tree/master/models/intel/person-reidentification-retail-0287) (`person-reidentification-retail-0267.onnx`)
 * **License:** Apache License, Version 2.0

@@ -15,6 +15,8 @@ import app.snapshot.media.pass1.Pass1StridePolicy
 import app.snapshot.media.pass3.ClippingRange
 import app.snapshot.media.pass3.Pass3RenderPipeline
 import app.snapshot.model.AbsentPolicy
+import app.snapshot.model.BoxPx
+import app.snapshot.model.Detection
 import app.snapshot.model.EdlPlan
 import app.snapshot.model.EdlSegment
 import app.snapshot.model.FallbackBackground
@@ -97,6 +99,31 @@ class Pass1Pass3UnitTest {
 
         policy.reset()
         assertTrue(policy.shouldProcess(100L))
+    }
+
+    @Test
+    fun adaptiveStridePolicyCruisesAt10HzAndBoostsOnMotionOrCrowds() {
+        val policy = Pass1StridePolicy.adaptive()
+        assertEquals(Pass1StridePolicy.ADAPTIVE_CRUISE_STEP_US, policy.minStepUs)
+        assertFalse(policy.isMotionBoosted)
+
+        // Steady solo subject stays at cruise cadence (~10 Hz).
+        val solo1 = listOf(Detection(trackId = 1, classId = 0, box = BoxPx(100f, 100f, 200f, 400f), confidence = 0.9f))
+        policy.observeDetections(solo1, 1080, 1920)
+        assertFalse(policy.isMotionBoosted)
+        policy.observeDetections(solo1, 1080, 1920)
+        assertFalse(policy.isMotionBoosted)
+
+        // Second subject entering triggers motion boost (~20 Hz).
+        val crowd = solo1 + Detection(trackId = 2, classId = 0, box = BoxPx(600f, 100f, 700f, 400f), confidence = 0.9f)
+        policy.observeDetections(crowd, 1080, 1920)
+        assertTrue(policy.isMotionBoosted)
+        assertEquals(Pass1StridePolicy.ADAPTIVE_BOOST_STEP_US, policy.minStepUs)
+
+        // Returning to steady solo decays boost after hold frames.
+        repeat(4) { policy.observeDetections(solo1, 1080, 1920) }
+        assertFalse(policy.isMotionBoosted)
+        assertEquals(Pass1StridePolicy.ADAPTIVE_CRUISE_STEP_US, policy.minStepUs)
     }
 
     @Test

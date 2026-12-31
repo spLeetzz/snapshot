@@ -1,5 +1,6 @@
 package app.snapshot.media.gl
 
+import android.opengl.EGL14
 import android.opengl.GLES20
 import androidx.media3.common.util.GlUtil
 import androidx.media3.common.util.UnstableApi
@@ -111,6 +112,10 @@ internal class DualKawaseBlurPass {
     }
 
     fun release() {
+        if (EGL14.eglGetCurrentContext() == EGL14.EGL_NO_CONTEXT) {
+            resetHandlesWithoutGl()
+            return
+        }
         var failure: GlUtil.GlException? = null
         fun deleteGl(block: () -> Unit) {
             try {
@@ -164,6 +169,25 @@ internal class DualKawaseBlurPass {
         configured = false
 
         failure?.let { throw it }
+    }
+
+    fun resetHandlesWithoutGl() {
+        downFboId = 0
+        upFboId = 0
+        downTexId = 0
+        upTexId = 0
+        downProgramId = 0
+        upProgramId = 0
+        downInputTexLoc = -1
+        downDestTexelSizeLoc = -1
+        upBlurTexLoc = -1
+        upTexelSizeLoc = -1
+        upDimFactorLoc = -1
+        outputWidth = 0
+        outputHeight = 0
+        blurWidth = 0
+        blurHeight = 0
+        configured = false
     }
 
     private fun createBlurTargets() {
