@@ -43,5 +43,13 @@
 - [x] Merge all 6 audited branches into `main`
 - [x] Wire concrete DI graph (`LiteRtFrameMlEngine` + `SnapshotApplication.onCreate()` -> Pass 1/2/3 + live `SnapshotGlEffect` preview + `ThermalPacer` stride control)
 - [x] Pre-push static audit (`R.string.*` parity, `@OptIn(UnstableApi::class)`, `unitTests.isReturnDefaultValues = true`)
-- [ ] Push `main` to `spLeetzz/snapshot` on GitHub and verify GitHub Actions CI (`test`, `testDebugUnitTest`, `assembleDebug`) passes 100% green
-- [ ] Fix any CI compile/test issues until debug APK artifact builds cleanly
+- [x] Hardened Pass 1 EGL/GPU thread affinity (`SnapshotPass1` pinned thread + `EglProxySurface.withEglCurrent`), ExoPlayer `setVideoEffects` pre-`prepare()` + `VideoMetadataProber` upright sizing, and `ThermalPacer` API 30 safety
+- [x] Push `main` to `spLeetzz/snapshot` on GitHub and verify GitHub Actions CI (`test`, `testDebugUnitTest`, `assembleDebug`) passes 100% green (`52867725448`)
+- [x] Remove 6 merged worktrees under `/home/aditya/Code/snapshot-wt/` and delete merged local/remote `feat/*` branches
+
+---
+
+## Phase 4 — Commercial-Safe LiteRT Models & On-Device ADB Verification
+- [x] Replace AGPL/academic models with permissive commercial-safe alternatives (`YOLOv9-T` MIT + Intel Open Model Zoo `person-reidentification-retail-0287` Apache-2.0) and add `THIRD_PARTY_LICENSES.md`
+- [ ] Run `.github/workflows/export-models.yml` to export and verify `yolov9t_fp16.tflite` + `reid_osnet_0287_fp16.tflite` (FP32 I/O + FP16 weights + ONNX parity)
+- [ ] Bundle verified `.tflite` assets (or side-load/build debug APK with models) and test end-to-end Pass 1/2/3 + live preview + audio splice + MediaStore publish on Redmi Note 8 Pro via ADB
