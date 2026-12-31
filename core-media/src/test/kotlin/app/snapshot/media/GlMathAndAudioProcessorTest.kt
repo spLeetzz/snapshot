@@ -307,7 +307,7 @@ class GlMathAndAudioProcessorTest {
         assertEquals(0, readSample(secondOutput, 4800 - firstChunkFrames, 0))
         assertEquals(0, readSample(secondOutput, 9599 - firstChunkFrames, 0))
         assertEquals(0, readSample(secondOutput, 9600 - firstChunkFrames, 0))
-        assertEquals(amplitude.toInt(), readSample(secondOutput, 2400 - firstChunkFrames, 0))
+        assertEquals(amplitude.toInt(), readSample(firstOutput, 2400, 0))
         assertEquals(amplitude.toInt(), readSample(secondOutput, 7200 - firstChunkFrames, 0))
         assertEquals(amplitude.toInt(), readSample(secondOutput, 12_000 - firstChunkFrames, 0))
         assertEquals(amplitude.toInt(), readSample(secondOutput, 14_399 - firstChunkFrames, 0))

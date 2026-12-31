@@ -28,6 +28,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -36,7 +37,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
-import kotlin.coroutines.coroutineContext
 
 /**
  * Wiring seam between `:core-worker` and the concrete Pass 1/2/3 implementations that live in
@@ -198,8 +198,9 @@ class SnapshotPipelineWorker(
             updateForeground(updated)
         }
 
-        val pumpSupervisor = SupervisorJob(coroutineContext[Job])
-        val pumpScope = CoroutineScope(coroutineContext + pumpSupervisor)
+        val workerCtx = currentCoroutineContext()
+        val pumpSupervisor = SupervisorJob(workerCtx[Job])
+        val pumpScope = CoroutineScope(workerCtx + pumpSupervisor)
         val pumpJob = reporter.startPump(pumpScope, updateForeground)
         try {
             val initialRecord = runCatching {

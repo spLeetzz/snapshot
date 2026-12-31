@@ -209,11 +209,11 @@ class ModelStore(private val context: Context) : AutoCloseable {
     }
 
     companion object {
-        /** Default YOLO11n/s FP16/INT8 detector asset in `app/src/main/assets/`. */
-        const val ASSET_YOLO_DETECTOR: String = "yolo11n_fp16.tflite"
+        /** Default YOLOv9-T (MIT) FP16 detector asset in `app/src/main/assets/`. */
+        const val ASSET_YOLO_DETECTOR: String = "yolov9t_fp16.tflite"
 
-        /** Default OSNet embedder asset in `app/src/main/assets/`. */
-        const val ASSET_OSNET_EMBEDDER: String = "osnet_x0_25_fp16.tflite"
+        /** Default Intel OmniScaleNet Re-ID 0287 (Apache-2.0) FP16 embedder asset in `app/src/main/assets/`. */
+        const val ASSET_OSNET_EMBEDDER: String = "reid_osnet_0287_fp16.tflite"
 
         private const val CPU_THREADS = 4
         private const val TAG = "ModelStore"
