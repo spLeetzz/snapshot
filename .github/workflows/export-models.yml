@@ -77,19 +77,6 @@ jobs:
           )
           print(f"Exported ONNX: {onnx_path} ({os.path.getsize(onnx_path) / (1024 * 1024):.2f} MB)")
 
-          # Freeze static shapes in ONNX with onnxruntime/onnx so onnx2tf cannot collapse dims to 1.
-          import onnx
-          m_yolo = onnx.load(onnx_path)
-          m_yolo.graph.input[0].type.tensor_type.shape.dim[0].dim_value = 1
-          m_yolo.graph.input[0].type.tensor_type.shape.dim[1].dim_value = 3
-          m_yolo.graph.input[0].type.tensor_type.shape.dim[2].dim_value = 480
-          m_yolo.graph.input[0].type.tensor_type.shape.dim[3].dim_value = 480
-          if len(m_yolo.graph.output[0].type.tensor_type.shape.dim) == 3:
-              m_yolo.graph.output[0].type.tensor_type.shape.dim[0].dim_value = 1
-              m_yolo.graph.output[0].type.tensor_type.shape.dim[1].dim_value = 84
-              m_yolo.graph.output[0].type.tensor_type.shape.dim[2].dim_value = 4725
-          onnx.save(m_yolo, onnx_path)
-
           subprocess.run(
               [
                   sys.executable, "-m", "onnx2tf",
